@@ -6,7 +6,7 @@
  */
 
 import type { Dirent } from 'node:fs';
-import { readdir, readFile, realpath } from 'node:fs/promises';
+import { readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -17,7 +17,7 @@ import {
   type ScannedRoot,
 } from '../types';
 import { parseExtensionsJson, type StateFileEntry } from './extensions-json';
-import { loadExtension } from './manifest';
+import { loadExtension, MAX_STATE_FILE_BYTES, readContainedFile } from './manifest';
 import { compareVersions, parseDirNameCandidates } from './package-info';
 import { defaultRoots, profileStateDirs, type RootSpec } from './roots';
 
@@ -54,15 +54,12 @@ async function readObsoleteSet(
   diagnostics: ScanDiagnostic[],
 ): Promise<ReadonlySet<string>> {
   const obsoletePath = join(rootRealPath, '.obsolete');
-  let rawText: string;
-  try {
-    rawText = await readFile(obsoletePath, 'utf8');
-  } catch (err) {
-    if (!isEnoent(err)) {
-      const message = err instanceof Error ? err.message : String(err);
+  const read = await readContainedFile(obsoletePath, rootRealPath, MAX_STATE_FILE_BYTES);
+  if (!read.ok) {
+    if (read.reason !== 'missing') {
       diagnostics.push({
         level: 'warn',
-        message: `Could not read .obsolete file: ${message}`,
+        message: `Skipping .obsolete file: ${read.message}`,
         path: obsoletePath,
       });
     }
@@ -70,7 +67,7 @@ async function readObsoleteSet(
   }
 
   try {
-    const parsed: unknown = JSON.parse(rawText);
+    const parsed: unknown = JSON.parse(read.content);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       diagnostics.push({
         level: 'warn',
@@ -97,10 +94,15 @@ async function readObsoleteSet(
   }
 }
 
+interface ProfileStateCandidate {
+  readonly filePath: string;
+  readonly profileDirReal: string;
+}
+
 async function listProfileStateFiles(
   profilesDir: string,
   diagnostics: ScanDiagnostic[],
-): Promise<string[]> {
+): Promise<ProfileStateCandidate[]> {
   let dirents: Dirent[];
   try {
     dirents = await readdir(profilesDir, { withFileTypes: true });
@@ -116,14 +118,29 @@ async function listProfileStateFiles(
     return [];
   }
 
-  const files: string[] = [];
+  const candidates: ProfileStateCandidate[] = [];
   for (const dirent of dirents) {
-    if (dirent.isDirectory()) {
-      files.push(join(profilesDir, dirent.name, 'extensions.json'));
+    if (!dirent.isDirectory()) {
+      continue;
+    }
+    const profileDir = join(profilesDir, dirent.name);
+    try {
+      const profileDirReal = await realpath(profileDir);
+      candidates.push({
+        filePath: join(profileDirReal, 'extensions.json'),
+        profileDirReal,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Could not resolve profile directory: ${message}`,
+        path: profileDir,
+      });
     }
   }
-  files.sort(compareStrings);
-  return files;
+  candidates.sort((a, b) => compareStrings(a.filePath, b.filePath));
+  return candidates;
 }
 
 async function scanViaStateEntries(
@@ -136,8 +153,19 @@ async function scanViaStateEntries(
   for (const entry of entries) {
     const loaded = await loadExtension(entry.resolvedDir, rootRealPath, fork);
     diagnostics.push(...loaded.diagnostics);
-    if (loaded.extension && !byKey.has(loaded.extension.installationKey)) {
-      byKey.set(loaded.extension.installationKey, loaded.extension);
+    if (loaded.extension) {
+      const ext = loaded.extension;
+      const manifestId = `${ext.id.publisher}.${ext.id.name}`;
+      if (entry.id.toLowerCase() !== manifestId || entry.version !== ext.id.version) {
+        diagnostics.push({
+          level: 'warn',
+          message: `State file lists ${entry.id}@${entry.version} but manifest declares ${manifestId}@${ext.id.version}; trusting manifest.`,
+          path: ext.manifestPath,
+        });
+      }
+      if (!byKey.has(ext.installationKey)) {
+        byKey.set(ext.installationKey, ext);
+      }
     }
   }
   return [...byKey.values()];
@@ -270,7 +298,10 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
 
   const diagnostics: ScanDiagnostic[] = [];
   const scannedRoots: ScannedRoot[] = [];
-  const seenRealRoots = new Set<string>();
+  const groupedRoots = new Map<
+    string,
+    { readonly primaryFork: EditorFork; readonly forks: EditorFork[] }
+  >();
   const allExtensions = new Map<string, InstalledExtension>();
 
   for (const spec of allRoots) {
@@ -303,29 +334,43 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
       continue;
     }
 
-    if (seenRealRoots.has(rootReal)) {
+    // Scan each physical root once (attributed to the first fork that named it),
+    // but retain all forks pointing at it so profile state lists from every fork merge.
+    const existing = groupedRoots.get(rootReal);
+    if (existing) {
+      if (!existing.forks.includes(spec.fork)) {
+        existing.forks.push(spec.fork);
+      }
       continue;
     }
-    seenRealRoots.add(rootReal);
+    groupedRoots.set(rootReal, { primaryFork: spec.fork, forks: [spec.fork] });
+  }
 
+  for (const [rootReal, { primaryFork, forks }] of groupedRoots.entries()) {
     const defaultEntries: StateFileEntry[] = [];
     const profileEntries: StateFileEntry[] = [];
 
     const defaultStateFile = join(rootReal, 'extensions.json');
-    const defaultParsed = await parseExtensionsJson(defaultStateFile, rootReal);
+    const defaultParsed = await parseExtensionsJson(defaultStateFile, rootReal, rootReal);
     diagnostics.push(...defaultParsed.diagnostics);
     if (defaultParsed.ok) {
       defaultEntries.push(...defaultParsed.entries);
     }
 
-    const profileDirs = spec.fork === 'custom' ? [] : (profileDirsByFork.get(spec.fork) ?? []);
-    for (const profilesDir of profileDirs) {
-      const profileFiles = await listProfileStateFiles(profilesDir, diagnostics);
-      for (const profileFile of profileFiles) {
-        const parsed = await parseExtensionsJson(profileFile, rootReal);
-        diagnostics.push(...parsed.diagnostics);
-        if (parsed.ok) {
-          profileEntries.push(...parsed.entries);
+    for (const fork of forks) {
+      const profileDirs = fork === 'custom' ? [] : (profileDirsByFork.get(fork) ?? []);
+      for (const profilesDir of profileDirs) {
+        const profileCandidates = await listProfileStateFiles(profilesDir, diagnostics);
+        for (const candidate of profileCandidates) {
+          const parsed = await parseExtensionsJson(
+            candidate.filePath,
+            rootReal,
+            candidate.profileDirReal,
+          );
+          diagnostics.push(...parsed.diagnostics);
+          if (parsed.ok) {
+            profileEntries.push(...parsed.entries);
+          }
         }
       }
     }
@@ -335,7 +380,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
       const fromState = await scanViaStateEntries(
         [...defaultEntries, ...profileEntries],
         rootReal,
-        spec.fork,
+        primaryFork,
         diagnostics,
       );
       for (const ext of fromState) {
@@ -343,7 +388,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
       }
     } else {
       // A valid profile file must not suppress directory fallback when default extensions.json fails.
-      const fromFallback = await scanViaFallbackDirs(rootReal, spec.fork, diagnostics);
+      const fromFallback = await scanViaFallbackDirs(rootReal, primaryFork, diagnostics);
       for (const ext of fromFallback) {
         foundByKey.set(ext.installationKey, ext);
       }
@@ -351,7 +396,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
         const fromProfiles = await scanViaStateEntries(
           profileEntries,
           rootReal,
-          spec.fork,
+          primaryFork,
           diagnostics,
         );
         for (const ext of fromProfiles) {
@@ -371,7 +416,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
 
     scannedRoots.push({
       path: rootReal,
-      fork: spec.fork,
+      fork: primaryFork,
       exists: true,
       extensionCount: found.length,
     });

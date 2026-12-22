@@ -4,9 +4,9 @@
  * fallback) from per-entry failures (skipping only the offending entry).
  */
 
-import { readFile } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import type { ScanDiagnostic } from '../types';
+import { MAX_STATE_FILE_BYTES, readContainedFile } from './manifest';
 
 export interface StateFileEntry {
   readonly id: string;
@@ -28,7 +28,11 @@ export type StateFileParseResult =
 
 const WINDOWS_DRIVE_URI_PATH_RE = /^\/([A-Za-z]):(\/|$)/;
 
-function uriObjectToFsPath(record: Record<string, unknown>, rawPath: string): string {
+/**
+ * Convert a serialized VS Code `file` URI object's path to a native-style
+ * filesystem path (Windows drive letters and UNC authorities).
+ */
+export function uriObjectToFsPath(record: Record<string, unknown>, rawPath: string): string {
   const isSerializedUri =
     record.scheme === 'file' ||
     typeof record.$mid === 'number' ||
@@ -42,8 +46,7 @@ function uriObjectToFsPath(record: Record<string, unknown>, rawPath: string): st
   }
   const driveMatch = WINDOWS_DRIVE_URI_PATH_RE.exec(rawPath);
   if (driveMatch) {
-    const drive = driveMatch[1];
-    return `${drive}:${rawPath.slice(2)}`;
+    return rawPath.slice(1);
   }
   return rawPath;
 }
@@ -74,15 +77,6 @@ function resolveEntryLocation(record: Record<string, unknown>, rootPath: string)
   return null;
 }
 
-function isEnoent(err: unknown): boolean {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'code' in err &&
-    (err as { code?: string }).code === 'ENOENT'
-  );
-}
-
 /**
  * Read and parse an `extensions.json` state file.
  *
@@ -92,26 +86,25 @@ function isEnoent(err: unknown): boolean {
  *
  * @param filePath - Path to `extensions.json`.
  * @param rootRealPath - Realpath of the extensions root used to resolve relative locations.
+ * @param expectedDirReal - Realpath of the directory that must contain `filePath` (defaults to `rootRealPath`).
  */
 export async function parseExtensionsJson(
   filePath: string,
   rootRealPath: string,
+  expectedDirReal: string = rootRealPath,
 ): Promise<StateFileParseResult> {
-  let rawText: string;
-  try {
-    rawText = await readFile(filePath, 'utf8');
-  } catch (err) {
-    if (isEnoent(err)) {
+  const read = await readContainedFile(filePath, expectedDirReal, MAX_STATE_FILE_BYTES);
+  if (!read.ok) {
+    if (read.reason === 'missing') {
       return { ok: false, reason: 'missing', diagnostics: [] };
     }
-    const message = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       reason: 'unreadable',
       diagnostics: [
         {
           level: 'warn',
-          message: `Could not read extensions state file: ${message}`,
+          message: `Skipping extensions state file: ${read.message}`,
           path: filePath,
         },
       ],
@@ -120,7 +113,7 @@ export async function parseExtensionsJson(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = JSON.parse(read.content);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {

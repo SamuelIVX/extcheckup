@@ -3,7 +3,8 @@
  * resolution for discovered extensions.
  */
 
-import { readFile, realpath } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import {
   type EditorFork,
@@ -27,6 +28,84 @@ export function isInside(root: string, target: string): boolean {
   }
   const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
   return target.startsWith(prefix);
+}
+
+export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+export const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
+
+export type ContainedReadResult =
+  | { readonly ok: true; readonly realPath: string; readonly content: string }
+  | {
+      readonly ok: false;
+      readonly reason: 'missing' | 'outside' | 'not-file' | 'too-large' | 'unreadable';
+      readonly message: string;
+    };
+
+/**
+ * Resolve `filePath` via `realpath`, enforce containment under `expectedDirReal`,
+ * confirm it is a regular file within `maxBytes`, and read it as UTF-8.
+ *
+ * SECURITY: prevents symlink traversal (CWE-59) and guards against non-regular
+ * or oversized metadata files stalling or exhausting inventory memory.
+ */
+export async function readContainedFile(
+  filePath: string,
+  expectedDirReal: string,
+  maxBytes: number,
+): Promise<ContainedReadResult> {
+  let fileReal: string;
+  try {
+    fileReal = await realpath(filePath);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { ok: false, reason: 'missing', message: 'File does not exist.' };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: 'unreadable', message };
+  }
+
+  if (!isInside(expectedDirReal, fileReal)) {
+    return {
+      ok: false,
+      reason: 'outside',
+      message: 'Path resolves outside its expected directory.',
+    };
+  }
+
+  let fileStat: Stats;
+  try {
+    fileStat = await stat(fileReal);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { ok: false, reason: 'missing', message: 'File does not exist.' };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: 'unreadable', message };
+  }
+
+  if (!fileStat.isFile()) {
+    return {
+      ok: false,
+      reason: 'not-file',
+      message: 'Path is not a regular file.',
+    };
+  }
+
+  if (fileStat.size > maxBytes) {
+    return {
+      ok: false,
+      reason: 'too-large',
+      message: `File size ${fileStat.size} bytes exceeds limit of ${maxBytes} bytes.`,
+    };
+  }
+
+  try {
+    const content = await readFile(fileReal, 'utf8');
+    return { ok: true, realPath: fileReal, content };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: 'unreadable', message };
+  }
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -148,32 +227,21 @@ export async function loadExtension(
   }
 
   const manifestCandidate = join(installDirReal, 'package.json');
-  let manifestReal: string;
-  try {
-    manifestReal = await realpath(manifestCandidate);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    diagnostics.push({
-      level: isEnoent(err) ? 'error' : 'warn',
-      message: `Skipping extension with unreadable or missing package.json: ${message}`,
-      path: manifestCandidate,
-    });
+  const read = await readContainedFile(manifestCandidate, installDirReal, MAX_MANIFEST_BYTES);
+  if (!read.ok) {
+    const level = read.reason === 'missing' ? 'error' : 'warn';
+    const message =
+      read.reason === 'outside'
+        ? 'Skipping extension whose package.json resolves outside its install directory.'
+        : `Skipping extension with unusable package.json: ${read.message}`;
+    diagnostics.push({ level, message, path: manifestCandidate });
     return { extension: null, diagnostics };
   }
 
-  if (!isInside(installDirReal, manifestReal)) {
-    diagnostics.push({
-      level: 'warn',
-      message: 'Skipping extension whose package.json resolves outside its install directory.',
-      path: manifestCandidate,
-    });
-    return { extension: null, diagnostics };
-  }
-
+  const manifestReal = read.realPath;
   let rawJson: unknown;
   try {
-    const text = await readFile(manifestReal, 'utf8');
-    rawJson = JSON.parse(text);
+    rawJson = JSON.parse(read.content);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     diagnostics.push({

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { extensionKey } from '../types';
+import { uriObjectToFsPath } from './extensions-json';
 import { discoverExtensions } from './index';
 import { isInside } from './manifest';
 import { compareVersions, parseDirNameCandidates } from './package-info';
@@ -115,9 +116,15 @@ describe('Spec 02 — roots & pure helpers', () => {
     expect(compareVersions('2.0.0+local', '2.0.0')).toBe(0);
     expect(compareVersions('1.2.3', '1.10.0')).toBeLessThan(0);
     expect(compareVersions('1.0.0', 'custom')).toBeGreaterThan(0);
-    // Reject invalid semver (leading zero, empty prerelease id) so they fall back below valid semver.
+    // Reject invalid semver (leading zero in core or numeric prerelease, empty prerelease id).
     expect(compareVersions('01.0.0', '1.0.0')).toBeLessThan(0);
     expect(compareVersions('1.0.0-', '1.0.0')).toBeLessThan(0);
+    expect(compareVersions('9.0.0-01', '1.0.0')).toBeLessThan(0);
+    // Keep -0, -01a, and +01 valid SemVer.
+    expect(compareVersions('1.0.0-0', '1.0.0')).toBeLessThan(0);
+    expect(compareVersions('1.0.0-01a', '1.0.0')).toBeLessThan(0);
+    expect(compareVersions('1.0.0+01', '1.0.0')).toBe(0);
+    expect(compareVersions('1.0.0-0', 'custom')).toBeGreaterThan(0);
     // Preserve precision past Number.MAX_SAFE_INTEGER.
     expect(compareVersions('9007199254740992.0.0', '9007199254740993.0.0')).toBeLessThan(0);
     expect(compareVersions('1.0.0-9007199254740992', '1.0.0-9007199254740993')).toBeLessThan(0);
@@ -624,5 +631,146 @@ describe('Spec 02 — discoverExtensions', () => {
     });
     expect(result.extensions).toHaveLength(1);
     expect(result.extensions[0]?.fork).toBe('custom');
+  });
+
+  it('uriObjectToFsPathStripsSingleLeadingSlashForWindowsDrives', () => {
+    expect(uriObjectToFsPath({ scheme: 'file' }, '/C:/Users/u/ext/pub.demo-1.0.0')).toBe(
+      'C:/Users/u/ext/pub.demo-1.0.0',
+    );
+    expect(uriObjectToFsPath({ scheme: 'file', authority: 'server' }, '/share/ext')).toBe(
+      '//server/share/ext',
+    );
+    expect(uriObjectToFsPath({}, '/Users/u/ext')).toBe('/Users/u/ext');
+  });
+
+  it('symlinkedMetadataFilesOutsideExpectedDirAreSkipped', async () => {
+    const home = makeTempDir();
+    const outside = makeTempDir();
+    const outsideState = join(outside, 'extensions.json');
+    const outsideObsolete = join(outside, '.obsolete');
+    writeFileSync(outsideState, '[]', 'utf8');
+    writeFileSync(outsideObsolete, '{}', 'utf8');
+
+    const vscodeRoot = join(home, '.vscode', 'extensions');
+    writeExt(vscodeRoot, 'pub.real-1.0.0', {
+      publisher: 'pub',
+      name: 'real',
+      version: '1.0.0',
+    });
+    symlinkSync(outsideState, join(vscodeRoot, 'extensions.json'));
+
+    const cursorRoot = join(home, '.cursor', 'extensions');
+    writeExt(cursorRoot, 'pub.cur-1.0.0', {
+      publisher: 'pub',
+      name: 'cur',
+      version: '1.0.0',
+    });
+    symlinkSync(outsideObsolete, join(cursorRoot, '.obsolete'));
+
+    const result = await discoverExtensions({ homeDir: home, env: {} });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['cur', 'real']);
+    const warnings = result.diagnostics.filter(
+      (d) => d.level === 'warn' && d.message.includes('outside its expected directory'),
+    );
+    expect(warnings.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('stateFileIdentityMismatchEmitsWarnDiagnostic', async () => {
+    const root = makeTempDir();
+    const dir = writeExt(root, 'pub.actual-2.0.0', {
+      publisher: 'pub',
+      name: 'actual',
+      version: '2.0.0',
+    });
+
+    writeFileSync(
+      join(root, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.listed' }, version: '1.0.0', location: { path: dir } },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => `${e.id.name}@${e.id.version}`)).toEqual(['actual@2.0.0']);
+    expect(
+      result.diagnostics.some(
+        (d) =>
+          d.level === 'warn' &&
+          d.message.includes('pub.listed@1.0.0') &&
+          d.message.includes('pub.actual@2.0.0'),
+      ),
+    ).toBe(true);
+  });
+
+  it('sharedPhysicalRootAcrossTwoForksMergesBothProfileLists', async () => {
+    const home = makeTempDir();
+    const sharedRoot = join(home, '.vscode', 'extensions');
+    const extA = writeExt(sharedRoot, 'pub.alpha-1.0.0', {
+      publisher: 'pub',
+      name: 'alpha',
+      version: '1.0.0',
+    });
+    const extB = writeExt(sharedRoot, 'pub.beta-1.0.0', {
+      publisher: 'pub',
+      name: 'beta',
+      version: '1.0.0',
+    });
+
+    // Cursor's extensions root symlinks to VS Code's physical root.
+    const cursorParent = join(home, '.cursor');
+    mkdirSync(cursorParent, { recursive: true });
+    symlinkSync(sharedRoot, join(cursorParent, 'extensions'));
+
+    // Valid default extensions.json lists only alpha.
+    writeFileSync(
+      join(sharedRoot, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.alpha' }, version: '1.0.0', location: { path: extA } },
+      ]),
+      'utf8',
+    );
+
+    // Cursor profile lists beta.
+    const cursorProfile = join(profileBaseForPlatform(home, 'Cursor'), 'prof-c');
+    mkdirSync(cursorProfile, { recursive: true });
+    writeFileSync(
+      join(cursorProfile, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.beta' }, version: '1.0.0', location: { path: extB } },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({ homeDir: home, env: {} });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['alpha', 'beta']);
+    expect(result.roots.filter((r) => r.exists)).toHaveLength(1);
+    expect(result.roots.find((r) => r.exists)?.fork).toBe('vscode');
+  });
+
+  it('nonRegularStateFileWarnsAndFallsBack', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.ok-1.0.0', {
+      publisher: 'pub',
+      name: 'ok',
+      version: '1.0.0',
+    });
+    mkdirSync(join(root, 'extensions.json'));
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['ok']);
+    expect(
+      result.diagnostics.some(
+        (d) => d.level === 'warn' && d.message.includes('not a regular file'),
+      ),
+    ).toBe(true);
   });
 });
