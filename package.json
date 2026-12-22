@@ -3,7 +3,7 @@
   "displayName": "ExtCheckup — Audit Your Installed Extensions",
   "description": "Audit the editor extensions already installed on this machine for supply-chain risk.",
   "publisher": "samuelivx",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -138,7 +138,7 @@
     }
   },
   "scripts": {
-    "build": "tsup src/extension.ts src/scanWorker.ts --format cjs --external vscode --out-dir dist",
+    "build": "tsup",
     "typecheck": "tsc --noEmit",
     "lint": "biome check src",
     "pretest": "npm run build",
