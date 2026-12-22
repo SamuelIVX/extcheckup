@@ -23,4 +23,9 @@ vi.mock('vscode', () => ({
   window: {
     showInformationMessage: vi.fn(async () => undefined),
   },
+  workspace: {
+    getConfiguration: vi.fn(() => ({
+      get: vi.fn(() => undefined),
+    })),
+  },
 }));

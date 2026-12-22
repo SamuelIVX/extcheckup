@@ -1,0 +1,40 @@
+/**
+ * Fixed point-weight rubric for every `FindingCode` (Spec 06 Design).
+ */
+
+import type { FindingCode } from '../types';
+
+export const CODE_WEIGHTS: Readonly<Record<FindingCode, number>> = {
+  // Threat intel + metadata (05)
+  KNOWN_MALICIOUS: 100,
+  THREAT_INTEL_UNKNOWN: 0,
+  PUBLISHER_UNVERIFIED: 10,
+  STALE_EXTENSION: 8,
+  LOW_INSTALL_COUNT: 6,
+
+  // Static code scan (04)
+  INVISIBLE_UNICODE: 40,
+  READS_SENSITIVE_PATH: 30,
+  CHILD_PROCESS: 25,
+  WASM_INSTANTIATE: 20,
+  CRYPTO_DECRYPT: 20,
+  EVAL: 18,
+  NEW_FUNCTION: 18,
+  DYNAMIC_REQUIRE: 15,
+  BASE64_BLOB: 12,
+  HARDCODED_IP: 10,
+  NETWORK_REQUEST: 8,
+  FS_WRITE: 6,
+
+  // Manifest + graph (03)
+  MANIFEST_INVALID: 20,
+  TRANSITIVE_DEPENDENCY: 12,
+  SUSPICIOUS_VERSION: 10,
+  HAS_EXTENSION_PACK: 10,
+  HAS_EXTENSION_DEPENDENCIES: 10,
+  MISSING_DEPENDENCY: 8,
+  ACTIVATION_BROAD: 6,
+  DEPENDENCY_CYCLE: 5,
+  MISSING_REPOSITORY: 4,
+  ACTIVATION_STARTUP: 3,
+};

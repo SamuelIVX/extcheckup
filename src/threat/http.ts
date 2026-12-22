@@ -94,6 +94,53 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+async function readResponseTextBounded(
+  response: Response,
+  maxBytes: number,
+): Promise<
+  { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string }
+> {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, reason: `response exceeded ${maxBytes} byte limit` };
+    }
+  }
+
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return { ok: false, reason: `response exceeded ${maxBytes} byte limit` };
+    }
+    return { ok: true, text };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: `response exceeded ${maxBytes} byte limit` };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return { ok: true, text: Buffer.concat(chunks, total).toString('utf8') };
+}
+
 /**
  * Perform an HTTPS JSON request with per-attempt timeout, at most one retry
  * with backoff, and fail-closed diagnostics.
@@ -156,7 +203,18 @@ export async function fetchHttpsJson(options: HttpJsonOptions): Promise<HttpJson
         return { ok: false, aborted: false, status, reason: lastReason };
       }
 
-      const text = await response.text();
+      const bodyResult = await readResponseTextBounded(response, MAX_RESPONSE_BYTES);
+      if (!bodyResult.ok) {
+        options.requests.push({ url: options.url, purpose: options.purpose, ok: false, status });
+        options.onAttempt?.();
+        options.diagnostics.push({
+          level: 'warn',
+          message: `Threat intel ${options.purpose} response from "${options.url}" rejected: ${bodyResult.reason}.`,
+        });
+        return { ok: false, aborted: false, status, reason: bodyResult.reason };
+      }
+
+      const text = bodyResult.text;
       let data: unknown;
       try {
         data = JSON.parse(text);
