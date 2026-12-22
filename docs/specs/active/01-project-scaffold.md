@@ -66,6 +66,10 @@ their own.
 11. WHEN the extension is packaged, THE SYSTEM SHALL declare `extensionKind: ["ui"]` and SHALL
     NOT declare `activationEvents`, `extensionDependencies`, or `extensionPack`; a test SHALL
     assert the absence of those keys.
+12. WHEN the extension is packaged, every `extCheckup.*` configuration property SHALL declare
+    `"scope": "machine"`, so a workspace's settings cannot override scan roots, endpoints, caps,
+    or export paths; a test SHALL assert it. `readConfig` reads `vscode.workspace.getConfiguration('extCheckup')`,
+    which honors the machine scope and ignores workspace values for these keys.
 
 ## Failure Modes & Edge Cases
 1. WHEN `package.json` `engines.vscode` is higher than the running editor, THE SYSTEM SHALL rely
@@ -76,8 +80,8 @@ their own.
    diagnostic naming the key (R4).
 3. WHEN `severityThreshold` is not one of `info|low|medium|high|critical`, THE SYSTEM SHALL
    default to `info`.
-4. WHEN `concurrency` is `0` or non-integer, THE SYSTEM SHALL clamp it to `1` and emit a
-   diagnostic.
+4. WHEN `concurrency` is `0` or non-integer, THE SYSTEM SHALL substitute the default (`4`) and
+   emit one `warn` diagnostic naming the key (R4).
 5. WHEN the same command id is registered twice (e.g. a double `activate`), THE SYSTEM SHALL not
    throw; registration is idempotent within a session.
 
@@ -85,8 +89,9 @@ their own.
 - `package.json` contains the three commands and the documented config keys; a test parses the
   manifest and asserts the exact id set (R1).
 - `tsc --noEmit` exits `0` (R2).
-- `readConfig({})` returns `DEFAULT_CONFIG`; `readConfig({ 'extCheckup.scan.timeoutMs': -5 })`
-  returns the default and a diagnostic (R3, R4).
+- `readConfig({}).config` deep-equals `DEFAULT_CONFIG` with no diagnostics;
+  `readConfig({ 'extCheckup.scan.timeoutMs': -5 }).config` returns the default and one
+  diagnostic (R3, R4).
 - Activating a mock `ExtensionContext` registers exactly the three command ids (R5).
 - Invoking a stub handler resolves with an informational message and does not reject (R6).
 - The manifest has no `"*"` in `activationEvents` and no `activationEvents` key at all (R7).
@@ -94,6 +99,8 @@ their own.
 - A static test asserts `src/extension.ts` imports no network or fs modules (R10).
 - The manifest declares `extensionKind: ["ui"]` and has no `activationEvents`,
   `extensionDependencies`, or `extensionPack` keys (R11).
+- Every `extCheckup.*` configuration property in `package.json` declares
+  `"scope": "machine"` (R12).
 
 ## Design
 
@@ -125,24 +132,44 @@ their own.
     "configuration": {
       "title": "ExtCheckup",
       "properties": {
-        "extCheckup.roots": { "type": "array", "items": { "type": "string" }, "default": [] },
-        "extCheckup.threatIntel.enabled": { "type": "boolean", "default": false },
+        "extCheckup.roots": {
+          "type": "array", "items": { "type": "string" }, "default": [], "scope": "machine"
+        },
+        "extCheckup.threatIntel.enabled": {
+          "type": "boolean", "default": false, "scope": "machine"
+        },
         "extCheckup.threatIntel.blocklistUrl": {
           "type": "string",
-          "default": "https://main.vscode-cdn.net/extensions/marketplace.json"
+          "default": "https://main.vscode-cdn.net/extensions/marketplace.json",
+          "scope": "machine"
         },
-        "extCheckup.threatIntel.metadataEnabled": { "type": "boolean", "default": false },
-        "extCheckup.scan.maxFileBytes": { "type": "number", "default": 5000000, "minimum": 1024 },
-        "extCheckup.scan.maxFilesPerExtension": { "type": "number", "default": 5000, "minimum": 1 },
-        "extCheckup.scan.maxTotalBytesPerExtension": { "type": "number", "default": 100000000, "minimum": 1024 },
-        "extCheckup.scan.timeoutMs": { "type": "number", "default": 20000, "minimum": 1000 },
-        "extCheckup.scan.concurrency": { "type": "number", "default": 4, "minimum": 1, "maximum": 16 },
+        "extCheckup.threatIntel.metadataEnabled": {
+          "type": "boolean", "default": false, "scope": "machine"
+        },
+        "extCheckup.scan.maxFileBytes": {
+          "type": "number", "default": 5000000, "minimum": 1024, "scope": "machine"
+        },
+        "extCheckup.scan.maxFilesPerExtension": {
+          "type": "number", "default": 5000, "minimum": 1, "scope": "machine"
+        },
+        "extCheckup.scan.maxTotalBytesPerExtension": {
+          "type": "number", "default": 100000000, "minimum": 1024, "scope": "machine"
+        },
+        "extCheckup.scan.timeoutMs": {
+          "type": "number", "default": 20000, "minimum": 1000, "scope": "machine"
+        },
+        "extCheckup.scan.concurrency": {
+          "type": "number", "default": 4, "minimum": 1, "maximum": 16, "scope": "machine"
+        },
         "extCheckup.severityThreshold": {
           "type": "string",
           "enum": ["info", "low", "medium", "high", "critical"],
-          "default": "info"
+          "default": "info",
+          "scope": "machine"
         },
-        "extCheckup.export.directory": { "type": "string", "default": "" }
+        "extCheckup.export.directory": {
+          "type": "string", "default": "", "scope": "machine"
+        }
       }
     }
   },
@@ -223,6 +250,7 @@ export interface Finding {
   readonly file?: string;   // path relative to installDir
   readonly line?: number;
   readonly evidence?: string; // sanitized, <= 120 chars, secrets masked
+  readonly reference?: string; // https URL only (e.g. the blocklist that flagged it)
 }
 
 export interface DependencyEdge {
@@ -346,21 +374,23 @@ In 01, all three handlers resolve after showing `vscode.window.showInformationMe
 - `tscStrictCompiles` (R2) — run in CI, not a unit test
 - `readConfigEmptyReturnsDefaults` (R3)
 - `readConfigWrongTypeFallsBackWithDiagnostic` (R4)
-- `readConfigClampsConcurrencyAndBadSeverity` (R4, Failure 3–4)
+- `readConfigFallsBackOnBadConcurrencyAndSeverity` (R4, Failure 3–4)
 - `activateRegistersThreeCommandsOnce` (R5, Failure 5)
 - `stubHandlersResolveWithoutRejection` (R6)
 - `extensionModuleImportsNoFsOrNetwork` (R10)
 - `manifestDeclaresUntrustedWorkspaceSupport` (R9)
-- High-risk mutants to kill: `>=` vs `>` in the concurrency clamp (Failure 4); returning the
-  raw value instead of the default in `readConfig` (R4); registering the command outside the
-  subscriptions array (R5).
+- `manifestConfigIsMachineScoped` (R12)
+- High-risk mutants to kill: accepting `concurrency: 0` instead of falling back to the default
+  (Failure 4); returning the raw value instead of the default in `readConfig` (R4); registering
+  the command outside the subscriptions array (R5); dropping `scope: "machine"` from a setting
+  (R12).
 
 ## Constraints
 - Dependencies: none. Phase 01 of a greenfield project.
 - Backward compatibility: n/a (greenfield). After 02, `src/types.ts` changes are additive only.
 - Oracle Contract: this spec seeds the fixture layout (`fixtures/corpus/`, `fixtures/expected/`)
-  referenced by the set-level Differential Oracle Contract in `README.md`; it adds no oracle
-  logic itself.
+  referenced by the set-level Differential Oracle Contract in `docs/specs/README.md`; it adds no
+  oracle logic itself.
 
 ## Context
 - [VS Code Extension API](https://code.visualstudio.com/api) — activation events, contributes,

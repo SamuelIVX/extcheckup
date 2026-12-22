@@ -53,8 +53,9 @@ escalate above what any single signal would.
 7. WHEN `findings` contains a code with no weight entry, THE SYSTEM SHALL assign it weight `0`
    and still include it in `reasons` with generic text (never throw).
 8. WHEN `runScan(options)` runs, THE SYSTEM SHALL execute: discover (02) → manifest analysis
-   (03) → graph analysis (03) → static scan (04) → threat intel/metadata (05) → merge findings →
-   score each extension (06) → build `ScanReport`.
+   (03) → graph analysis (03, collecting its diagnostics) → static scan (04) → threat
+   intel/metadata (05) → merge findings → score each extension (06) → assemble `ScanReport`
+   through the pure `finalizeScan` helper (Design), which the isolated runner in `08` also uses.
 9. WHEN `runScan` builds the report, THE SYSTEM SHALL sort `extensions` by severity desc then
    `installationKey` asc, and SHALL compute `summary` counts (`total` plus one per `Severity`)
    over the extensions included after the threshold filter.
@@ -85,8 +86,10 @@ escalate above what any single signal would.
    once.
 4. WHEN `runScan` finds zero extensions, THE SYSTEM SHALL return a valid `ScanReport` with
    `discovered: 0`, `extensions: []`, zeroed `summary`, and the discovery diagnostics.
-5. WHEN the threat-intel phase throws, THE SYSTEM SHALL catch it, record a diagnostic, and
-   score from manifest/graph/code findings alone.
+5. WHEN the threat-intel phase throws, THE SYSTEM SHALL catch it, record an `error` diagnostic,
+   emit `THREAT_INTEL_UNKNOWN` (info) for every discovered extension when threat intel was
+   enabled (a failed lookup is never `clean`, per 05 R4), and score from manifest/graph/code
+   findings plus that unknown finding.
 6. WHEN `now()` returns an invalid date, THE SYSTEM SHALL still emit a string timestamp (the
    report must never throw on formatting).
 7. WHEN two extensions have the same score and severity, THE SYSTEM SHALL order them by
@@ -113,6 +116,8 @@ escalate above what any single signal would.
   status, and `activity.filesWritten` lists only the storage cache path (R15).
 - A `severityThreshold: 'high'` report contains only `high`/`critical` extensions (R10).
 - A throwing scanner is caught and the report still contains the extension (R12).
+- A throwing threat-intel phase yields an `error` diagnostic plus `THREAT_INTEL_UNKNOWN` on
+  each extension when intel was enabled, and still produces scored extensions (Failure 5).
 
 ## Design
 ```ts
@@ -142,6 +147,26 @@ export interface RunScanOptions {
   readonly onProgress?: (done: number, total: number) => void; // added in 08; additive
 }
 export function runScan(options: RunScanOptions): Promise<ScanReport>;
+
+/** Raw phase outputs collected by runScan or the worker runner in 08. */
+export interface ScanPhaseOutput {
+  readonly config: ExtCheckupConfig;
+  readonly toolVersion: string;
+  readonly generatedAt: string;
+  readonly roots: readonly ScannedRoot[];
+  readonly extensions: readonly InstalledExtension[];
+  readonly manifestFindings: ReadonlyMap<string, readonly Finding[]>;
+  readonly graphFindings: ReadonlyMap<string, readonly Finding[]>;
+  readonly codeResults: ReadonlyMap<string, ScanResult>; // by installationKey
+  readonly intelFindings: ReadonlyMap<string, readonly Finding[]>; // by extensionKey (identity)
+  readonly enrich: Pick<EnrichResult, 'requests' | 'diagnostics' | 'cachePath'>;
+  readonly threatIntelRequested: boolean;
+  readonly metadataRequested: boolean;
+  readonly diagnostics: readonly ScanDiagnostic[]; // discovery + any phase-level diagnostics
+}
+/** Pure: merges findings per installation, scores, applies the threshold, sorts, summarizes,
+ *  and collects diagnostics from every phase input into the final ScanReport. */
+export function finalizeScan(output: ScanPhaseOutput): ScanReport;
 ```
 
 **Weight table** (`weights.ts`):
@@ -176,16 +201,20 @@ attributed to the highest matching escalation's `RiskReason` (R4):
 commands."`). Kept in one file so wording is reviewed once.
 
 **Orchestration order** (`runScan`): sequential discovery; manifest + graph findings computed
-in memory; `scanExtension` run per extension with `config.concurrency` bounded in flight; one
-`enrichExtensions` call for all extensions; findings merged per extension; `scoreExtension`
-per extension; threshold filter; sort; summary; return.
+in memory (graph diagnostics kept); `scanExtension` run per extension with `config.concurrency`
+bounded in flight; one `enrichExtensions` call for all extensions; raw phase outputs handed to
+`finalizeScan`, which merges findings per installation, scores, applies the threshold, sorts,
+and builds the summary.
 
 **`scanHandler` body (`src/commands.ts`).** Reads `readConfig(...)` from workspace config,
 resolves the threat-intel adapters (`blocklist` adapter always; `isMalicious` adapter only when a
 key exists in `context.secrets`), loads or creates the per-install cache HMAC key in
 `context.secrets` (`extCheckup.cacheKey`), passes `cacheDir: context.globalStorageUri.fsPath`,
-runs `runScan`, persists the report to `workspaceState`, and calls `showReportHandler`. In 08
-this call is moved into a worker thread with a progress notification and cancellation.
+runs the scan, persists the report to `workspaceState`, and calls `showReportHandler`. In 08
+the scan is executed through the isolated runner (`runScanInWorker` in `src/scanRunner.ts`):
+a prepare worker runs discovery/manifest/graph/enrichment, a pool of task workers runs
+`scanExtension` per extension with a hard per-extension timeout, and `finalizeScan` assembles
+the report from the collected results.
 
 ## Current State
 - Nothing exists beyond 01–05. [verified]
@@ -209,6 +238,7 @@ this call is moved into a worker thread with a progress notification and cancell
 - `runScanSortsAndSummarizes` (R8–R11)
 - `severityThresholdFiltersExtensions` (R10)
 - `throwingScannerIsCaughtAndExtensionStillPresent` (R12, Failure 4–5)
+- `throwingThreatIntelYieldsUnknownAndStillScores` (Failure 5)
 - `emptyRootYieldsValidReport` (Failure 4)
 - High-risk mutants to kill: threshold `>=` vs `>` at each boundary (R3); escalation delta
   computed as `floor` instead of `floor - raw` (R4); duplicate codes summed twice (Failure 3);
@@ -220,7 +250,7 @@ this call is moved into a worker thread with a progress notification and cancell
 - Backward compatibility: `scoreExtension`, `RunScanOptions`, `runScan`, and `ScanReport` are
   consumed by 07; additive changes only after 07 merges.
 - Oracle Contract: `runScan` is the candidate entry point for the set-level fixture oracle
-  (`README.md`). Scoring fixtures assert exact `score`/`severity`.
+  (`docs/specs/README.md`). Scoring fixtures assert exact `score`/`severity`.
 - Security: this spec composes TM-05/TM-09-safe modules; it adds no I/O of its own beyond what
   the phases it calls already perform.
 

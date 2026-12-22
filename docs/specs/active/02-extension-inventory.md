@@ -51,12 +51,16 @@ manifest normalization; every later analysis phase consumes its output.
 6. WHEN a candidate extension's `package.json` is missing, unparseable, or lacks a non-empty
    `name`, `publisher`, or `version`, THE SYSTEM SHALL skip it, record an `error` diagnostic
    naming the path, and SHALL NOT throw.
-7. WHEN more than one version of the same `publisher.name` is present in a root, THE SYSTEM
-   SHALL keep the current one named by `extensions.json` when available, otherwise the highest
-   semver, and SHALL record a `warn` diagnostic listing the versions seen.
-8. WHEN resolving an extension directory or manifest, THE SYSTEM SHALL `realpath` it and SHALL
-   skip (with a `warn` diagnostic) any entry whose real path is not a directory contained under
-   the root's `realpath`.
+7. WHEN falling back to directory scanning in a root (no parseable `extensions.json` for that
+   root) and more than one version of the same `publisher.name` is present, THE SYSTEM SHALL
+   keep the highest semver and SHALL record a `warn` diagnostic listing the versions seen.
+   WHEN an `extensions.json` state file (default or profile) lists installations, THE SYSTEM
+   SHALL keep every listed installation regardless of other versions of the same id in that
+   root (R4, R10) — a profile pinning an older version is a real installation, not a duplicate.
+8. WHEN resolving an extension directory or its manifest, THE SYSTEM SHALL `realpath` both the
+   extension directory and its `package.json` and SHALL skip (with a `warn` diagnostic) any
+   entry whose real extension directory or manifest path is not contained under the root's
+   `realpath`.
 9. WHEN a manifest declares `main`, THE SYSTEM SHALL resolve it against `installDir`; if the
    resolved path escapes `installDir` or does not exist, THE SYSTEM SHALL set `mainEntry` to
    `null` (the escaping case also records a `warn` diagnostic).
@@ -89,7 +93,8 @@ manifest normalization; every later analysis phase consumes its output.
 5. WHEN a manifest is valid JSON but a field has the wrong type (e.g. `publisher: 42`), THE
    SYSTEM SHALL treat it as missing and skip with an `error` diagnostic.
 6. WHEN the same extension id appears via two forks (e.g. installed in both VS Code and Cursor),
-   THE SYSTEM SHALL keep both (they are distinct installations) — dedupe is per-root, not global.
+   THE SYSTEM SHALL keep both (they are distinct installations) — dedupe is per
+   `installationKey`, not per id.
 7. WHEN `extensions.json` lists a path that no longer exists, THE SYSTEM SHALL skip that entry
    with a `warn` diagnostic and continue with the remaining entries.
 
@@ -109,8 +114,12 @@ manifest normalization; every later analysis phase consumes its output.
 - Without `extensions.json`, folder-name parsing yields the same ids (R5).
 - A malformed `package.json` is skipped with an `error` diagnostic and the scan returns the rest
   (R6).
-- Two versions of one extension yield one entry (current/highest) plus a `warn` diagnostic (R7).
+- Two versions of one extension in fallback mode yield one entry (highest) plus a `warn`
+  diagnostic (R7).
+- Two profiles in one fork referencing two different versions of the same extension yield two
+  installations (R4, R7, R10).
 - A symlinked extension dir pointing outside the root is skipped with a diagnostic (R8).
+- A `package.json` symlink pointing outside the root is skipped with a diagnostic (R8).
 - A `main` of `../../evil.js` yields `mainEntry: null` and a `warn` diagnostic (R9).
 - Output is sorted by `extensionKey` then `installationKey` and unique by `installationKey`
   (R10, R11).
@@ -181,7 +190,9 @@ shape is [assumed].
 
 **Containment** (`src/inventory/manifest.ts`): `const root = await realpath(rootPath)`; for each
 candidate `const real = await realpath(candidate)`; skip unless `real === root ||
-real.startsWith(root + sep)`. This is the single chokepoint that enforces TM-10.
+real.startsWith(root + sep)`. The same check is applied to `<installDir>/package.json` after
+`realpath` so a manifest symlink cannot pull in a sibling extension's manifest. This is the
+single chokepoint that enforces TM-10.
 
 ## Current State
 - Fork extension paths: see the table above; the five mainstream ones are [verified] from public
@@ -205,8 +216,10 @@ real.startsWith(root + sep)`. This is the single chokepoint that enforces TM-10.
 - `extensionsJsonIsAuthoritativeWhenPresent` (R4)
 - `fallsBackToDirectoryScanWithoutExtensionsJson` (R5)
 - `malformedManifestSkippedWithErrorDiagnostic` (R6)
-- `multipleVersionsKeepCurrentAndWarn` (R7)
+- `multipleVersionsKeepHighestInFallbackAndWarn` (R7)
+- `profileStateKeepsMultipleVersions` (R4, R7, R10)
 - `symlinkEscapingRootIsSkipped` (R8, TM-10)
+- `symlinkedManifestEscapingRootIsSkipped` (R8, TM-10)
 - `mainPathTraversalYieldsNullEntry` (R9, TM-12)
 - `profileOnlyExtensionDiscovered` (R4, R13)
 - `malformedProfileStateFileWarnsAndContinues` (R13)
@@ -218,7 +231,8 @@ real.startsWith(root + sep)`. This is the single chokepoint that enforces TM-10.
 - `prereleaseVersionOrderedBelowRelease` (Failure 3)
 - High-risk mutants to kill: `startsWith(root)` without the separator guard (would accept
   `/root-evil`); `<` vs `<=` in semver comparison (R7); swallowing the `EACCES` instead of
-  recording it (R3).
+  recording it (R3); containment checked on the extension directory but not on `package.json`
+  (R8).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`.

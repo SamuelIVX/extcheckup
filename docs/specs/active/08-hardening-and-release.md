@@ -41,12 +41,15 @@ VSIX with a repeatable release checklist.
 1. WHEN any module under `src/inventory/`, `src/analysis/`, `src/threat/`, `src/scoring/`,
    `src/scan.ts`, or `src/report/` is compiled, IT SHALL NOT import `vscode`; a test SHALL read
    those files and fail on a `vscode` import so the core stays worker-safe and unit-testable.
-2. WHEN the `extCheckup.scan` command runs, THE SYSTEM SHALL execute `runScan` in a
-   `worker_threads` worker, forward `{ done, total }` progress to a `vscode.window.withProgress`
-   notification, and keep the extension host responsive.
-3. WHEN the user cancels the progress notification, THE SYSTEM SHALL terminate the worker and
-   show "ExtCheckup: scan cancelled." without an error dialog; WHEN `runScan` receives an aborted
-   `signal`, it SHALL stop starting new extension scans and reject with an `AbortError`.
+2. WHEN the `extCheckup.scan` command runs, THE SYSTEM SHALL execute the scan through
+   `runScanInWorker`: a prepare task worker runs discovery, manifest/graph analysis, and
+   enrichment; a pool of at most `config.concurrency` task workers runs `scanExtension` per
+   extension; `{ done, total }` progress is forwarded to a `vscode.window.withProgress`
+   notification; and the extension host stays responsive.
+3. WHEN the user cancels the progress notification, THE SYSTEM SHALL terminate every scan
+   worker and show "ExtCheckup: scan cancelled." without an error dialog; WHEN `runScan`
+   receives an aborted `signal`, it SHALL stop starting new extension scans and reject with an
+   `AbortError`.
 4. WHEN scanning, THE SYSTEM SHALL enforce `maxFileBytes`, `maxFilesPerExtension`,
    `maxTotalBytesPerExtension`, `timeoutMs`, and `concurrency`; it SHALL skip an over-limit file
    with a diagnostic and SHALL NOT read it fully into memory.
@@ -89,11 +92,13 @@ VSIX with a repeatable release checklist.
 15. WHEN a release is cut, THE SYSTEM SHALL follow `docs/RELEASE.md`: 2FA on the Marketplace
     account, a Trusted Publishing policy for `publish.yml` in environment `release`, branch
     protection on `main`, tag protection on `v*`, environment approval; version
-    bump, CHANGELOG, green checks, `vsce ls`, package, `npm run verify-release` (R19), install
-    the VSIX into a clean profile via `code --extensions-dir <tmp> --install-extension <vsix>`,
-    smoke scan, open report, export both formats, uninstall, tag, publish, and verify the
-    Marketplace listing from a clean profile. Release notes SHALL include the self-scan result
-    and MAY link third-party scans (Socket / isMalicious / VirusTotal) of the VSIX.
+    bump, CHANGELOG, green checks, `vsce ls`, package, `npm run verify-release -- --vsix
+    <vsix> --ref HEAD` (R19), install the VSIX into a clean profile via
+    `code --extensions-dir <tmp> --install-extension <vsix>`, smoke scan, open report, export
+    both formats, uninstall, tag, publish, then verify the published VSIX downloaded from the
+    GitHub Release with `npm run verify-release -- --vsix <downloaded> --ref <tag>` and verify
+    the Marketplace listing from a clean profile. Release notes SHALL include the self-scan
+    result and MAY link third-party scans (Socket / isMalicious / VirusTotal) of the VSIX.
 16. WHEN the repo is published, IT SHALL include `README.md` — what/install/usage/finding
     table/**"Why trust ExtCheckup?"** with a capabilities table (what it reads, writes, and sends;
     what it never does) and how to verify a release — plus `SECURITY.md` (private vulnerability
@@ -108,12 +113,13 @@ VSIX with a repeatable release checklist.
     `self-scan-report.md`/`.json`; it SHALL fail if `score > 30` or any of `KNOWN_MALICIOUS`,
     `INVISIBLE_UNICODE`, `CHILD_PROCESS`, `EVAL`, `CRYPTO_DECRYPT` is present, and SHALL print
     the report. The report SHALL show `activity.networkRequests: []` under default config.
-19. WHEN `npm run verify-release -- <tag|vsix>` runs, IT SHALL rebuild from the tag
-    (`npm ci && npm run build`), extract the VSIX, and compare per-file SHA-256 of
-    `dist/extension.js`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, and `icon.png`
-    against the rebuilt outputs, exiting non-zero and naming the first differing file on
-    mismatch. The VSIX zip container itself may not be byte-identical (timestamps), so the
-    per-file manifest is the comparison unit and SHALL be published in the GitHub Release.
+19. WHEN `npm run verify-release -- --vsix <path> [--ref <tag|ref>]` runs, IT SHALL rebuild the
+    package from the given git ref (default `HEAD`: `npm ci && npm run build && vsce package
+    --no-dependencies`), extract both VSIXes, and compare the **complete** per-file SHA-256
+    manifest — every file present in either VSIX, with no allowlist of expected files; any
+    differing, missing, or extra file SHALL exit non-zero naming the first such path. The VSIX
+    zip container itself may not be byte-identical (timestamps), so the per-file manifest is
+    the comparison unit and SHALL be published in the GitHub Release.
 20. WHEN the README "Why trust ExtCheckup?" section is written, IT SHALL state, in a table: reads
     = extension directories under the discovered roots; writes = `globalStorageUri` cache and
     the export directory; sends = nothing by default, extension identity only when threat intel
@@ -122,10 +128,16 @@ VSIX with a repeatable release checklist.
     the source, the self-scan report, and the release verification steps.
 
 ## Failure Modes & Edge Cases
-1. WHEN the worker exits non-zero or crashes, THE SYSTEM SHALL catch the exit, show an error
-   notification with a "Show Logs" action, and leave the last stored report untouched.
-2. WHEN the worker exceeds the total scan timeout, THE SYSTEM SHALL terminate it and report a
-   timeout error.
+1. WHEN a scan task worker crashes or exits non-zero while scanning an extension, THE SYSTEM
+   SHALL record an `error` diagnostic naming the extension, keep the findings streamed so far
+   for it, spawn a replacement worker, and continue with the remaining extensions; WHEN the
+   prepare worker crashes or exits non-zero, THE SYSTEM SHALL show an error notification with a
+   "Show Logs" action and leave the last stored report untouched.
+2. WHEN an extension scan exceeds the per-extension hard timeout (`config.timeoutMs` + 2 s
+   grace), THE SYSTEM SHALL terminate that worker, keep the partial findings streamed so far
+   for that extension, record a `warn` diagnostic, spawn a replacement worker, and continue;
+   WHEN the prepare task exceeds `config.timeoutMs` + 2 s, THE SYSTEM SHALL terminate it and
+   report a timeout error.
 3. WHEN `globalStorageUri` is missing or unwritable, THE SYSTEM SHALL create it; if creation
    fails, it SHALL warn and skip caching, and the scan SHALL still return a report.
 4. WHEN the disk is full during export, THE SYSTEM SHALL fail the export with an error
@@ -146,13 +158,15 @@ VSIX with a repeatable release checklist.
 11. WHEN provenance attestation fails, the publish job SHALL fail before `vsce publish`.
 12. WHEN `self-scan` exceeds the budget or finds a forbidden code, CI SHALL fail naming the code
     and score.
-13. WHEN `verify-release` finds a hash mismatch, it SHALL exit non-zero and print the differing
-    file; a missing `icon.png` in the VSIX is a mismatch, not a skip.
+13. WHEN `verify-release` finds a differing, missing, or extra file, it SHALL exit non-zero and
+    name the first such path; a missing `icon.png` in the VSIX is a mismatch, not a skip.
 
 ## Acceptance Criteria
 - The boundary test fails if `vscode` is imported in a core module (R1).
-- A scan of the corpus runs in a worker; the extension host receives progress and a final
-  report; cancelling terminates the worker (R2, R3).
+- A scan of the corpus runs in workers; the extension host receives progress and a final
+  report; cancelling terminates every worker; a hung extension scan is killed at the hard
+  timeout while completed extensions and the hung extension's streamed partial findings survive
+  (R2, R3, Failure 2).
 - Oversize-file and symlink-loop fixtures complete within bounds with diagnostics (R4,
   Failure 5–6).
 - The empty-catch test and self-audit test pass (R5, R17).
@@ -165,19 +179,23 @@ VSIX with a repeatable release checklist.
 - `docs/THREAT-MODEL.md` maps every TM-01…TM-12 to an existing test name, and has the
   "Trust in ExtCheckup itself" section (R16).
 - `npm run self-scan` passes in CI and its report shows `networkRequests: []` (R18).
-- `npm run verify-release` passes on the published VSIX and fails on a modified bundle (R19).
+- `npm run verify-release` passes on the published VSIX and fails on a modified, missing, or
+  extra file (R19).
 - The publish workflow refuses non-tag refs and lacks any laptop-publish path (R14, Failure 10).
 - README contains the capabilities table and verification steps (R20).
 
 ## Design
 **Worker boundary.**
 ```ts
-// src/scanWorker.ts (runs in worker_threads)
-type WorkerRequest = { type: 'scan'; options: SerializedScanOptions };
+// src/scanWorker.ts (worker_threads task worker; imports core modules only)
+type WorkerTask =
+  | { type: 'prepare'; options: SerializedScanOptions }
+  | { type: 'scan'; installationKey: string; extension: InstalledExtension; options: ScanOptions };
 type WorkerResponse =
-  | { type: 'progress'; done: number; total: number }
-  | { type: 'result'; report: ScanReport }
-  | { type: 'error'; message: string };
+  | { type: 'prepared'; prepared: PreparedScan }
+  | { type: 'partial'; installationKey: string; findings: readonly Finding[]; stats: ScanStats }
+  | { type: 'scanned'; installationKey: string; result: ScanResult }
+  | { type: 'error'; installationKey?: string; message: string };
 
 // src/scanRunner.ts (extension host)
 export interface RunScanInWorkerOptions {
@@ -188,12 +206,25 @@ export interface RunScanInWorkerOptions {
 export function runScanInWorker(opts: RunScanInWorkerOptions): Promise<ScanReport>;
 ```
 `SerializedScanOptions` is `RunScanOptions` minus functions (`now` is sent as an ISO string, the
-worker builds `now = () => new Date(iso)`; progress arrives via the worker's `progress` messages,
-not a callback), plus adapter names (the worker constructs the blocklist/metadata adapters
-itself; the cache HMAC key from `SecretStorage` is passed only when threat intel is enabled;
-no keyed feed secret is passed unless configured). The worker
-imports only core modules — hence R1. On cancel: `worker.terminate()` and reject with
-`AbortError`. On message `error` or non-zero exit: reject with a descriptive error.
+worker builds `now = () => new Date(iso)`; progress arrives via worker messages, not a
+callback), plus adapter names (workers construct the blocklist/metadata adapters themselves;
+the cache HMAC key from `SecretStorage` is passed only when threat intel is enabled; no keyed
+feed secret is passed unless configured). `PreparedScan` carries the extensions, roots,
+manifest/graph/intel findings, `EnrichResult`, effective request flags, and diagnostics from
+discovery, manifest/graph, and enrichment. Workers import only core modules — hence R1.
+
+**Isolation model.** `runScanInWorker` keeps the extension host responsive and isolates the
+hard per-extension timeout without losing completed work: (1) one task worker runs `prepare`
+(discovery 02, manifest 03, graph 03, enrichment 05); (2) the runner dispatches one `scan`
+task per extension to a pool of at most `config.concurrency` task workers, and each task's
+`onPartial` callback is forwarded as a `partial` message after every file; (3) the runner arms
+a per-task timer at `config.timeoutMs + 2_000` ms — when it fires, it terminates that worker,
+keeps the extension's last `partial` snapshot plus a `warn` diagnostic, spawns a replacement
+worker, and continues with the remaining extensions; (4) a worker crash during a `scan` task is
+handled the same way with an `error` diagnostic; (5) on cancel, every worker is terminated and
+the promise rejects with `AbortError`; (6) the collected phase results are handed to the pure
+`finalizeScan` (06) to build the `ScanReport`. The in-process `runScan` remains the entry point
+for tests and `self-scan.ts`.
 
 **Resource guards** live in the owning specs (02/04) and are re-asserted here by fixture tests:
 byte/count caps, per-extension timeout, bounded concurrency, symlink containment, no symlink
@@ -227,7 +258,8 @@ markup. Findings triaged per `Github/git-and-pr-workflows.md` §4.1; valid ones 
   workflow.
 - `scripts/self-scan.ts`: imports `runScan` from `src/scan.ts`, scans the built extension, writes
   `self-scan-report.{md,json}`, enforces the R18 budget. Dev-only — not in the VSIX.
-- `scripts/verify-release.ts`: R19 rebuild + per-file hash comparison; `npm run verify-release`.
+- `scripts/verify-release.ts`: R19 rebuild from `--ref` + complete per-file hash comparison
+  against `--vsix`; `npm run verify-release -- --vsix <path> [--ref <tag|ref>]`.
 - `docs/THREAT-MODEL.md` §4 "Trust in ExtCheckup itself": least privilege, observability
   (activity log), reproducible/attributable build, dogfooding, publisher hygiene — each mapped
   to its control and test.
@@ -267,6 +299,9 @@ gates except the 10 s oracle bound.
 - `coreModulesDoNotImportVscode` (R1)
 - `scanRunsInWorkerAndReportsProgress` (R2)
 - `cancelTerminatesWorker` (R3, Acceptance)
+- `hungExtensionKilledAndOthersSurvive` (R2, Failure 2)
+- `partialFindingsSurviveHardKill` (R2, Failure 2)
+- `workerCrashContinuesRemainingExtensions` (Failure 1)
 - `oversizeFileSkippedWithoutReading` (R4, Failure 6)
 - `symlinkLoopTerminates` (Failure 5)
 - `noEmptyCatchBlocksInSrc` (R5)
@@ -278,14 +313,16 @@ gates except the 10 s oracle bound.
 - `packageManifestHasPublishFields` (R12)
 - `selfScanStaysWithinBudget` (R18)
 - `verifyReleaseDetectsModifiedBundle` (R19)
+- `verifyReleaseDetectsExtraOrMissingFile` (R19, Failure 13)
 - `publishWorkflowRequiresTagAndEnvironment` (R14, Failure 10)
 - `readmeContainsCapabilitiesAndVerification` (R20)
 - High-risk mutants to kill: self-scan budget check off-by-one or skipped (R18); verify-release
-  comparing only the archive hash or skipping a file (R19); publish workflow losing the tag guard
-  or environment (R14); removing the `vscode` boundary check (R1); dropping
-  `worker.terminate()` on cancel (R3); reading an oversize file before checking its size (R4);
-  logging evidence text (R9); write-path built from an extension id (R7); publish workflow
-  silently succeeding without a token (R14).
+  comparing only the archive hash or skipping a file (R19); verify-release checking an allowlist
+  instead of the complete file set (R19); hard-timeout path dropping completed extension results
+  (Failure 2); publish workflow losing the tag guard or environment (R14); removing the `vscode`
+  boundary check (R1); dropping `worker.terminate()` on cancel (R3); reading an oversize file
+  before checking its size (R4); logging evidence text (R9); write-path built from an extension
+  id (R7); publish workflow silently succeeding without a token (R14).
 
 ## Constraints
 - Dependencies: all of `01`–`07`. This is the final gate.
@@ -293,8 +330,10 @@ gates except the 10 s oracle bound.
   `extCheckup.showLogs` command in `package.json`.
 - Oracle Contract: the corpus runs through the worker runner in at least one test; oracle
   semantics (exact finding sets, 10 s bound, no network) are unchanged.
-- Security: closes THREAT-MODEL TM-02 (resource exhaustion), TM-07 (symlink/path), TM-10
-  (supply chain of the tool itself), TM-11 (telemetry/egress), TM-12 (log leakage).
+- Security: this spec hardens THREAT-MODEL TM-07 (resource exhaustion / bounded work), TM-10
+  (symlink/path containment), TM-05 (no exfiltration / offline default), and TM-06 (evidence
+  and log leakage); the tool's own supply-chain controls are THREAT-MODEL §4 "Trust in
+  ExtCheckup itself" (no TM id).
 
 ## Context
 - VS Code extension publishing docs (`vsce`, Trusted Publishing / `--oidc`, `.vscodeignore`).

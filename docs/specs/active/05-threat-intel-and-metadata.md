@@ -46,7 +46,7 @@ with the static findings from 04.
    SHALL accept it only if it parses as JSON with a `malicious` array of strings; it SHALL match
    by lowercased `publisher.name` (identity-level, all versions).
 3. WHEN an extension's id is present in the blocklist, THE SYSTEM SHALL emit `KNOWN_MALICIOUS`
-   (critical) with the blocklist URL as `reference`.
+   (critical) with the blocklist URL in `Finding.reference` (https URL only).
 4. WHEN the blocklist request fails, times out, returns a non-2xx status, returns non-JSON, or
    fails the shape check, THE SYSTEM SHALL record a `warn` diagnostic and SHALL emit
    `THREAT_INTEL_UNKNOWN` (info) for each extension — and SHALL NOT emit `clean`.
@@ -70,7 +70,9 @@ with the static findings from 04.
 11. WHEN writing the cache, THE SYSTEM SHALL write atomically (temp file + rename) under the
     provided `cacheDir` with a `cacheVersion` and an HMAC-SHA256 over the canonical JSON payload
     keyed by a per-install secret in `SecretStorage` (created on first use); on read it SHALL
-    validate version, schema, and HMAC, and treat an invalid or unsigned cache as empty.
+    validate version, schema, and HMAC, and treat an invalid or unsigned cache as empty. It
+    SHALL set `EnrichResult.cachePath` to the cache file path **only when this run wrote the
+    file** (absent when a fresh cache was used, intel was disabled, or the write failed).
 12. WHEN an expired cache entry said an extension was **not listed** (`clean`) and the refresh
     fails, THE SYSTEM SHALL report `unknown` (never `clean`); WHEN the expired entry said
     `malicious`, THE SYSTEM SHALL keep `malicious` and record a `warn` diagnostic that the
@@ -95,8 +97,10 @@ with the static findings from 04.
 7. WHEN a cache entry is expired, THE SYSTEM SHALL refetch; if the refetch fails, a stale
    `malicious` entry SHALL be kept (with a stale diagnostic), while a stale `clean`/absence
    entry SHALL become `unknown` (R12).
-8. WHEN two feeds disagree (one `malicious`, one `clean`), THE SYSTEM SHALL take the more severe
-   verdict (`malicious` > `suspicious` > `clean` > `unknown`).
+8. WHEN multiple feeds return verdicts for the same extension, THE SYSTEM SHALL merge them as:
+   any `malicious` wins; else any `suspicious`; else if any queried feed failed (`unknown`) the
+   merged verdict is `unknown` (a failed lookup never downgrades to `clean`); `clean` only when
+   every queried feed succeeded and none listed the extension.
 
 ## Acceptance Criteria
 - With intel disabled (even with `metadataEnabled: true`), a spy on `fetch`/`https.request`
@@ -114,6 +118,10 @@ with the static findings from 04.
   exactly at their boundaries, and nothing for `null` fields (R8).
 - A metadata 500 does not fail the scan (R9).
 - A corrupt/old-version/unsigned/HMAC-mismatched cache is treated as empty (R11, Failure 6).
+- `EnrichResult.cachePath` is set only on the run that wrote the cache; a fresh-cache run leaves
+  it absent (R11, R5).
+- A malicious feed plus a failed feed yields `malicious`; a clean feed plus a failed feed yields
+  `unknown`, never `clean` (Failure 8).
 
 ## Design
 ```ts
@@ -144,6 +152,7 @@ export interface EnrichResult {
   readonly findingsByExtension: ReadonlyMap<string, readonly Finding[]>;
   readonly requests: readonly NetworkRequest[]; // every attempted request, for the activity log
   readonly diagnostics: readonly ScanDiagnostic[];
+  readonly cachePath?: string; // set only when this run wrote the cache file
 }
 export function enrichExtensions(
   extensions: readonly InstalledExtension[],
@@ -158,7 +167,10 @@ export function enrichExtensions(
 - **`blocklist.ts` (default, zero-auth).** `GET https://main.vscode-cdn.net/extensions/marketplace.json`
   → `{ "malicious": ["publisher.name", ...] }`. [verified: the endpoint returns this shape on
   2026-12-20; it is a public CDN file] Match lowercased id. Identity-level (no version). This is
-  the default adapter and the only one shipped enabled in v1.
+  the default adapter and the only one shipped enabled in v1. The URL comes from the
+  machine-scoped `extCheckup.threatIntel.blocklistUrl` setting (workspace settings cannot
+  override it); a feed can only add a verdict — it never removes a local finding, and any
+  failure yields `unknown`.
 - **`ismalicious.ts` (optional, keyed).** `https://api.ismalicious.com` with `X-API-KEY` (base64
   `apiKey:apiSecret`), 500 free requests/month. [verified: public API docs] Key lives only in
   `context.secrets` (VS Code `SecretStorage`), never in settings or the cache. Adapter exists
@@ -213,13 +225,15 @@ this blocklist"* and MUST be rendered that way — never as "safe". This is enfo
 - `metadataNotFetchedWhenMasterSwitchOff` (R1)
 - `staleCleanRefreshFailureYieldsUnknown` (R12)
 - `staleMaliciousKeptWithDiagnostic` (R12)
-- `feedsDisagreeTakeMoreSevere` (Failure 8)
+- `feedsMergeMaliciousWinsAndFailedFeedYieldsUnknown` (Failure 8)
+- `cachePathReportedOnlyWhenWritten` (R11)
 - `mixedCaseIdMatchesLowercased` (Failure 5)
 - High-risk mutants to kill: failure branch returning `clean` instead of `unknown` (R4); stale
   `clean` fallback returning `clean` (R12); HMAC verification skipped (R11); metadata fetched
   when the master switch is off (R1);
   cache TTL comparison `<` vs `<=` (R5); metadata threshold `< 1000` vs `<= 1000`; retry loop
-  allowing 2 retries; dropping the `https:` check.
+  allowing 2 retries; dropping the `https:` check; feed merge letting `clean` outrank a failed
+  feed's `unknown` (Failure 8).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

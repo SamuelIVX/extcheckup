@@ -39,17 +39,19 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 1. WHEN `scanExtension(ext, options)` runs, THE SYSTEM SHALL enumerate `.js`, `.mjs`, and
    `.cjs` files under `ext.installDir` (including `node_modules`), sorted lexicographically,
    and SHALL honor the caps in `ScanOptions`.
-2. WHEN a file is larger than `maxFileBytes`, THE SYSTEM SHALL skip it, increment `truncated`,
-   record a `warn` diagnostic naming the path, and continue.
+2. WHEN a file is larger than `maxFileBytes`, THE SYSTEM SHALL skip it, increment `filesSkipped`,
+   set `truncated: true`, record a `warn` diagnostic naming the path, and continue.
 3. WHEN enumerating would exceed `maxFilesPerExtension` or reading would exceed
-   `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop at the cap, set `truncated: true`, record
-   a `warn` diagnostic, and return the findings gathered so far.
+   `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop at the cap, increment `filesSkipped` for
+   the candidates left unscanned, set `truncated: true`, record a `warn` diagnostic, and return
+   the findings gathered so far.
 4. WHEN the elapsed time exceeds `timeoutMs`, THE SYSTEM SHALL stop at the next deadline check
    (before each file, and every 1,000 AST nodes during traversal), set `timedOut: true`, record
    a `warn` diagnostic, and return partial findings. A single synchronous acorn parse cannot be
-   interrupted mid-call, so the hard bound is enforced by the worker in `08` (terminate at
-   `timeoutMs` + 2 s grace) — the soft check makes overruns rare and the hard kill makes them
-   bounded.
+   interrupted mid-call, so the hard bound is enforced by the runner in `08`: the extension's
+   worker is terminated at `timeoutMs` + 2 s grace and the findings streamed through
+   `ScanOptions.onPartial` (called after each file) are kept for that extension — the soft check
+   makes overruns rare and the hard kill makes them bounded without losing the rest of the scan.
 5. WHEN a candidate file's `realpath` is not under `ext.installDir`'s `realpath`, THE SYSTEM
    SHALL skip it with a `warn` diagnostic (symlink containment; TM-10).
 6. WHEN a JS file parses with acorn, THE SYSTEM SHALL run the AST rules; WHEN parsing fails,
@@ -59,19 +61,32 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 8. WHEN scanning completes, THE SYSTEM SHALL detect each code with the severity in the rules
    table (Design) and SHALL sort findings by severity desc, then code asc.
 9. WHEN producing evidence, THE SYSTEM SHALL truncate to ≤ 120 characters, strip control
-   characters, and redact secrets **before** attaching it: (a) known credential prefixes
-   regardless of length (`sk_live_`, `sk_test_`, `rk_`, `ghp_`, `gho_`, `ghs_`, `ghu_`,
-   `github_pat_`, `glpat-`, `xox[baprs]-`, `AKIA`, `AIza`, `npm_`, `eyJ`) and any high-entropy
-   run ≥ 20 chars → `[redacted]`; (b) when the line matches a credential-assignment pattern
+   characters, and redact secrets **before** attaching it, and neither `evidence` nor `detail`
+   SHALL embed raw string/template/regex literal contents from the scanned code:
+   (a) AST-derived evidence SHALL replace every string, template, and regex literal with `…`
+   (e.g. `eval("…")`), so arbitrary literal-embedded credentials (such as a short base64
+   `Basic <token>` argument) can never appear; the finding still names the rule, file, line,
+   and match count;
+   (b) for text-fallback evidence, known credential prefixes regardless of length (`sk_live_`,
+   `sk_test_`, `rk_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `glpat-`, `xox[baprs]-`,
+   `AKIA`, `AIza`, `npm_`, `eyJ`), a `Basic <base64>` token, and any high-entropy run ≥ 20 chars
+   → `[redacted]`;
+   (c) when the line matches a credential-assignment pattern
    (`password|secret|token|api[_-]?key|authorization` followed by `:`/`=`/quote) or was matched
    by `READS_SENSITIVE_PATH`/`CRYPTO_DECRYPT`, the raw excerpt SHALL be omitted entirely and
    replaced by `[redacted: sensitive line]`.
-10. WHEN the extension contains no scannable JS, THE SYSTEM SHALL return empty findings and
+10. WHEN the extension contains no scannable files (no `.js`/`.mjs`/`.cjs` files and no
+    non-JS `mainEntry` to scan as text), THE SYSTEM SHALL return empty findings and
     `filesScanned: 0` without error.
 11. WHEN scanning, THE SYSTEM SHALL NOT invoke `require`, `import`, `eval`, `new Function`,
     or any `child_process` method on scanned content.
 12. WHEN the same extension is scanned twice with the same options, THE SYSTEM SHALL return
     identical findings and stats.
+13. WHEN scanning decoded text, THE SYSTEM SHALL emit `INVISIBLE_UNICODE` (high) when any of:
+    tag characters `U+E0000–U+E007F` are present; a run of ≥ 4 variation selectors
+    (`U+FE00–U+FE0F` or `U+E0100–U+E01EF`) occurs; or zero-width characters (`U+200B`, `U+200C`,
+    `U+2060`, `U+FEFF`, and `U+200D` outside emoji ZWJ sequences) total ≥ 3 in the file. The
+    finding SHALL report the codepoint ranges and counts, not the raw characters.
 
 ## Failure Modes & Edge Cases
 1. WHEN a JS file contains invalid UTF-8, THE SYSTEM SHALL decode with replacement characters
@@ -87,8 +102,9 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
    non-literal expressions emit it.
 6. WHEN an IPv4 literal is loopback/private (`127.0.0.1`, `10.x`, `192.168.x`, `172.16–31.x`,
    `0.0.0.0`), THE SYSTEM SHALL NOT emit `HARDCODED_IP`.
-7. WHEN a file contains a single emoji variation selector (e.g. `❤️`), THE SYSTEM SHALL NOT
-   emit `INVISIBLE_UNICODE`; it SHALL emit only for the patterns in R13.
+7. WHEN a file contains a single emoji variation selector (e.g. `❤️`) or an emoji ZWJ sequence
+   (e.g. `👨‍👩‍👧`, which contains multiple `U+200D`), THE SYSTEM SHALL NOT emit `INVISIBLE_UNICODE`;
+   it SHALL emit only for the patterns in R13.
 8. WHEN `ext.mainEntry` is non-null, THE SYSTEM SHALL include it in the enumerated set even if
    its extension is unusual (e.g. `.ts` compiled path), and SHALL scan it as text if not JS.
 9. WHEN a directory entry is unreadable (`EACCES`), THE SYSTEM SHALL record a `warn` diagnostic
@@ -102,14 +118,21 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 - An unparseable obfuscated fixture still yields `EVAL`/`BASE64_BLOB`/`INVISIBLE_UNICODE` via
   fallback (R6).
 - A file over `maxFileBytes`, a tree over `maxFilesPerExtension`, and a slow fixture each set
-  the matching stat/diagnostic and still terminate (R2–R4).
+  the matching stat/diagnostic and still terminate; the oversize file increments
+  `filesSkipped` (R2–R4).
+- A file with no JS and no `mainEntry` yields `filesScanned: 0`; a non-JS `mainEntry` is
+  scanned as text (R10, Failure 8).
 - A symlinked file outside the root is skipped (R5).
 - A spy on `child_process`, `eval`, and `new Function` is never called during a scan (R11).
 - Two runs return deep-equal findings and stats (R12).
 - Evidence longer than 120 chars is truncated and a 500-char base64 literal appears as
   `[redacted]` (R9).
 - A short `sk_live_` key and a credential-assignment line never appear in evidence; the latter
-  becomes `[redacted: sensitive line]` (R9).
+  becomes `[redacted: sensitive line]` (R9). AST-derived evidence for `eval("Basic
+  dXNlcjpwYXNz")` renders as `eval("…")` with no literal contents (R9); text-fallback evidence
+  redacts a `Basic <base64>` token (R9).
+- A single emoji variation selector and a family emoji ZWJ sequence do not emit
+  `INVISIBLE_UNICODE` (Failure 7, R13).
 - An AST walk on a large synthetic file stops at the deadline check with `timedOut: true` (R4).
 
 ## Design
@@ -121,9 +144,16 @@ export interface ScanOptions {
   readonly maxTotalBytesPerExtension: number;
   readonly timeoutMs: number;
   readonly concurrency: number;
+  /** Optional progress snapshot after each file; the runner in 08 uses it to keep
+   *  partial findings if the worker must be terminated on the hard timeout. */
+  readonly onPartial?: (snapshot: {
+    readonly findings: readonly Finding[];
+    readonly stats: ScanStats;
+  }) => void;
 }
 export interface ScanStats {
   readonly filesScanned: number;
+  readonly filesSkipped: number;  // over maxFileBytes, unreadable, escaping, or cap-truncated
   readonly bytesScanned: number;
   readonly truncated: boolean;
   readonly timedOut: boolean;
@@ -159,7 +189,10 @@ export function scanExtension(
 **Invisible Unicode (`src/analysis/unicode.ts`, R13):** flag when any of:
 - tag characters `U+E0000–U+E007F` are present (always malicious in source);
 - a run of ≥ 4 variation selectors (`U+FE00–U+FE0F` or `U+E0100–U+E01EF`) occurs;
-- zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+FEFF`) total ≥ 3 in the file.
+- zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+FEFF`) total ≥ 3 in the
+  file — except `U+200D` occurrences that are emoji ZWJ joiners (preceded by an emoji-capable
+  codepoint per `\p{Extended_Pictographic}`/`\p{Emoji_Presentation}` and followed by `U+FE0F`
+  or another emoji-capable codepoint), which are not counted.
 A single emoji variation selector is exempt (Failure 7). The finding reports the codepoint
 ranges found and their count, not the raw characters.
 
@@ -170,10 +203,13 @@ just the inline form. Uses acorn's `walk`-equivalent written locally (no extra d
 **Evidence (`src/analysis/evidence.ts`):** `sanitizeEvidence(raw: string): string` — (1) if the
 line matches a credential-assignment pattern or comes from a sensitive-path/crypto rule, return
 `[redacted: sensitive line]` (no raw excerpt); (2) replace known credential prefixes
-(`sk_live_…`, `ghp_…`, `AKIA…`, `eyJ…`, etc.) and high-entropy runs ≥ 20 chars
-(`/[A-Za-z0-9+/_-]{20,}={0,2}/g`, `/[0-9a-f]{20,}/gi`) with `[redacted]`; (3) strip C0 control
-characters, collapse whitespace, truncate to 120 chars with `…`. Marked `SECURITY:` and tested
-against a short-key fixture.
+(`sk_live_…`, `ghp_…`, `AKIA…`, `eyJ…`, etc.), `Basic <base64>` tokens, and high-entropy runs
+≥ 20 chars (`/[A-Za-z0-9+/_-]{20,}={0,2}/g`, `/[0-9a-f]{20,}/gi`) with `[redacted]`; (3) strip
+C0 control characters, collapse whitespace, truncate to 120 chars with `…`. Separately,
+AST-derived evidence is rendered structurally: the walker emits the matched call/identifier
+with every string, template, and regex literal replaced by `…` (e.g. `eval("…")`), so literal
+contents never reach `sanitizeEvidence` or `detail`. Marked `SECURITY:` and tested against a
+short-key fixture and a `Basic` credential literal.
 
 **Concurrency + budget:** a tiny limiter (≤ `options.concurrency` in flight) with a monotonic
 deadline checked between files, before each parse, and every 1,000 AST nodes inside the walk
@@ -199,6 +235,8 @@ results). The hard bound for a single uninterruptible parse is the worker termin
 - `invisibleUnicodeTagCharsFlagged` (R8, R13)
 - `variationSelectorRunFlagged` (R13)
 - `singleEmojiVariationSelectorNotFlagged` (Failure 7)
+- `emojiZwjSequenceNotFlagged` (R13, Failure 7)
+- `zeroWidthRunFlagged` (R13)
 - `evalAndNewFunctionDetected` (R8)
 - `dynamicRequireFlaggedButStaticRequireIsNot` (R8, Failure 5)
 - `networkRequestAndHardcodedIpDetected` (R8)
@@ -214,12 +252,14 @@ results). The hard bound for a single uninterruptible parse is the worker termin
 - `cleanFixtureYieldsNoHighFindings` (R8)
 - `scannerNeverExecutesScannedCode` (R11, TM-09)
 - `evidenceTruncatedAndBase64Redacted` (R9, TM-06)
+- `evalLiteralContentsNeverInEvidence` (R9, TM-06)
 - `deterministicAcrossRuns` (R12)
 - High-risk mutants to kill (plus: sanitizer dropping the prefix check for short keys, and the
   deadline check moved outside the AST walk): containment check using `includes(root)` instead of prefix +
   separator; `>=` vs `>` on `maxFileBytes`; dropping the `visited` set in the AST walker (infinite
   recursion on cyclic AST nodes); `evidence` truncation at 120 vs 121; variation-selector run
-  threshold `>= 4` vs `>= 3`.
+  threshold `>= 4` vs `>= 3`; ZWJ exemption disabled (flags family emoji); AST evidence keeping
+  literal text instead of `…` (R9).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.
@@ -228,8 +268,9 @@ results). The hard bound for a single uninterruptible parse is the worker termin
   aliased bindings.
 - Backward compatibility: `scanExtension`, `ScanOptions`, `ScanResult` are consumed by 06;
   additive changes only after 06 merges.
-- Oracle Contract: this phase is the primary candidate under the fixture oracle in `README.md`;
-  `fixtures/expected/*.json` is the ground truth, never generated from scanner output.
+- Oracle Contract: this phase is the primary candidate under the fixture oracle in
+  `docs/specs/README.md`; `fixtures/expected/*.json` is the ground truth, never generated from
+  scanner output.
 
 ## Context
 - GlassWorm loader analysis — AES-256-CBC decrypt + `eval`; invisible Unicode variation

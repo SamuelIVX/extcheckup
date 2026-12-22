@@ -46,13 +46,19 @@ transitive delivery paths across the installed set.
    (the broader finding subsumes it).
 3. WHEN `buildDependencyGraph(extensions)` runs, THE SYSTEM SHALL create one node per
    `installationKey`, and for every `extensionDependencies` and `extensionPack` entry create an
-   edge whose `to` resolves to an installed installation with the matching `publisher.name`
-   (highest installed version when several exist; if several installations share that version,
-   prefer one in the same fork as the source, else the lexicographically smallest
-   `installationKey`), or to the raw id with `resolved: false` when not installed.
+   edge whose `to` resolves to an installation with the matching `publisher.name` **among
+   installations in the source installation's `fork`** (only those are visible to the source
+   editor) — highest installed version when several exist, and if several installations share
+   that version, the lexicographically smallest `installationKey`. When no installation with
+   that id exists in the source's fork, the edge SHALL point to the raw id with
+   `resolved: false` (an installation in another fork does not satisfy the dependency).
 4. WHEN an extension is the target of at least one resolved edge, THE SYSTEM SHALL emit
-   `TRANSITIVE_DEPENDENCY` (medium) on that extension, naming the source extension(s) and whether
-   the edge was a dependency or a pack entry.
+   `TRANSITIVE_DEPENDENCY` (medium) on that extension, naming in `detail` each delivery path
+   from the declaring root installation(s) to the target (e.g. `A → B → C`), whether the final
+   edge was a dependency or a pack entry, and the number of paths when more than 10 exist
+   (the first 10 paths are listed in deterministic order). The path SHALL be in the finding
+   itself so the chain stays visible when intermediate extensions are filtered out by
+   `severityThreshold`.
 5. WHEN an `extensionDependencies` entry is unresolved, THE SYSTEM SHALL emit
    `MISSING_DEPENDENCY` (medium) on the declaring extension. Unresolved `extensionPack` entries
    SHALL NOT emit a finding (packs are optional recommendations).
@@ -65,12 +71,14 @@ transitive delivery paths across the installed set.
    lexicographically smallest `installationKey` is first (direction preserved).
 7. WHEN `buildDependencyGraph` receives an empty list, THE SYSTEM SHALL return an empty graph
    and no findings.
-8. WHEN the same `publisher.name` is installed at multiple versions, THE SYSTEM SHALL resolve
-   edges to the highest version and SHALL NOT create duplicate edges to each version. Two
-   installations of the same version in different forks are distinct nodes; an edge resolves to
-   exactly one of them by the R3 tie-break.
+8. WHEN the same `publisher.name` is installed at multiple versions in one fork, THE SYSTEM
+   SHALL resolve edges from that fork to the highest version and SHALL NOT create duplicate
+   edges to each version. Two installations of the same version in different forks are distinct
+   nodes; an edge resolves to exactly one of them by the R3 tie-break.
 9. WHEN analysis completes, THE SYSTEM SHALL return findings grouped by `installationKey` in a
-   `ReadonlyMap`, with each installation's findings sorted deterministically.
+   `ReadonlyMap`, with each installation's findings sorted deterministically, and SHALL return
+   diagnostics (malformed dependency ids, cycle-cap truncation) alongside the findings in the
+   result objects defined in Design.
 
 ## Failure Modes & Edge Cases
 1. WHEN `extensionDependencies` is `undefined`, `null`, or an empty array, THE SYSTEM SHALL treat
@@ -88,11 +96,18 @@ transitive delivery paths across the installed set.
 6. WHEN `version` is `0.0.10`, THE SYSTEM SHALL still match `^0\.0\.\d+$`; when it is `0.1.0`,
    THE SYSTEM SHALL NOT.
 7. WHEN `repository` is an object without `url`, THE SYSTEM SHALL treat it as missing.
+8. WHEN an extension depends on an id that is installed only in a different fork, THE SYSTEM
+   SHALL leave the edge unresolved (`resolved: false`) and emit `MISSING_DEPENDENCY` for a
+   dependency (no finding for a pack entry) — the other fork's installation is not visible to
+   the source editor.
 
 ## Acceptance Criteria
 - Each manifest rule has a fixture and a test asserting the exact `(code, severity)` pair (R1).
 - `*` yields only `ACTIVATION_BROAD`, not `ACTIVATION_STARTUP` (R2).
-- A three-node chain A→B→C yields `TRANSITIVE_DEPENDENCY` on B and C (R4).
+- A three-node chain A→B→C yields `TRANSITIVE_DEPENDENCY` on B and C, and C's `detail` names
+  `A → B → C` (R4).
+- A dependency installed only in another fork is unresolved and emits `MISSING_DEPENDENCY`
+  (R3, Failure 8).
 - An unresolved `extensionDependencies` yields `MISSING_DEPENDENCY`; an unresolved
   `extensionPack` does not (R5).
 - A→B→A yields `DEPENDENCY_CYCLE` on both and terminates (R6).
@@ -109,19 +124,28 @@ transitive delivery paths across the installed set.
 export function analyzeManifest(ext: InstalledExtension): Finding[];
 
 // src/analysis/graph.ts
-/** Builds nodes + resolved/unresolved edges. No findings. */
-export function buildDependencyGraph(extensions: readonly InstalledExtension[]): DependencyGraph;
+export interface GraphBuildResult {
+  readonly graph: DependencyGraph;
+  readonly diagnostics: readonly ScanDiagnostic[];
+}
+export interface GraphAnalysisResult {
+  readonly findingsByExtension: ReadonlyMap<string, readonly Finding[]>;
+  readonly diagnostics: readonly ScanDiagnostic[];
+}
+/** Builds nodes + resolved/unresolved edges and diagnostics for malformed ids. No findings. */
+export function buildDependencyGraph(
+  extensions: readonly InstalledExtension[],
+): GraphBuildResult;
 
 /** Derives graph findings (transitive, missing, cycle) grouped by installationKey. */
-export function analyzeGraph(
-  graph: DependencyGraph,
-): ReadonlyMap<string, readonly Finding[]>;
+export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult;
 ```
 
 **Resolution rule:** `extensionDependencies` / `extensionPack` entries are `publisher.name`
-strings (no version). Index installations by `publisher.name` → highest version; resolve an edge
-to that version's installation (same-fork first, else smallest `installationKey`), else keep the
-raw string with `resolved: false`.
+strings (no version). Index installations by `publisher.name` → `fork` → highest version; an
+edge resolves only against installations in the source installation's `fork` (the source
+editor can only load those), to that version's installation (smallest `installationKey` on a
+tie), else keeps the raw string with `resolved: false`.
 
 **Cycle enumeration:** Johnson's algorithm over the simple directed graph (nodes =
 `installationKey`), bounded at 200 cycles per graph; report each simple cycle once
@@ -151,22 +175,28 @@ member installation.
 - `manifestInvalidWhenEnginesOrMainMissing` (R1)
 - `graphResolvesDependencyToHighestVersion` (R3, R8)
 - `graphMarksUnresolvedDependency` (R3, R5)
+- `dependencyResolvesOnlyWithinSourceFork` (R3, Failure 8)
 - `transitiveDependencyOnTarget` (R4)
+- `transitiveDependencyNamesFullPath` (R4)
 - `unresolvedPackIsNotAFinding` (R5)
+- `malformedDependencyIdYieldsDiagnostic` (Failure 2)
 - `cycleDetectedOncePerMemberAndTerminates` (R6, Failure 3–4)
+- `cycleCapYieldsInfoDiagnostic` (R6)
 - `emptyInputYieldsEmptyGraph` (R7)
 - `findingsSortedDeterministically` (R9)
 - High-risk mutants to kill (existing list, plus cycle cap off-by-one and edge resolution
-  ignoring fork tie-break): `*` check using substring match that also matches `onStartupFinished`
-  (R2); version regex missing the `$` anchor (would match `0.0.1-beta`); cycle walk lacking a
-  visited set (would loop); unresolved-pack mistakenly emitting `MISSING_DEPENDENCY` (R5).
+  ignoring fork scope): activation subsumption check dropped (emits both `ACTIVATION_BROAD` and
+  `ACTIVATION_STARTUP` for `activationEvents: ['*']`, R2); version regex missing the `$` anchor
+  (would match `0.0.1-beta`); cycle walk lacking a visited set (would loop); unresolved-pack
+  mistakenly emitting `MISSING_DEPENDENCY` (R5); `TRANSITIVE_DEPENDENCY` naming only the direct
+  parent instead of the full path (R4).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.
 - Backward compatibility: `analyzeManifest`, `buildDependencyGraph`, and `analyzeGraph` are
   consumed by 06; additive changes only after 06 merges.
 - Oracle Contract: manifest/graph rules are exercised through the set-level fixture oracle
-  (`fixtures/corpus/` + `fixtures/expected/`), defined in `README.md`.
+  (`fixtures/corpus/` + `fixtures/expected/`), defined in `docs/specs/README.md`.
 
 ## Context
 - Socket, "72 Malicious Open VSX Extensions Linked to GlassWorm … Using Transitive Dependencies"

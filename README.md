@@ -1,177 +1,183 @@
 # ExtCheckup
 
-A VS Code extension that audits the editor extensions **already installed on this machine** and
-tells the user, per extension and in plain English, how risky each one is. It is `npm audit` for
-the editor: it inventories every extension across VS Code and its forks (Cursor, VSCodium,
-Windsurf, Antigravity, VS Code Insiders/Server), reads each manifest and bundled JavaScript
-**without ever executing it**, and produces an explainable, offline-first risk report.
+**Audit the editor extensions already installed on your machine — read-only, offline-first, and
+without ever executing a line of their code.**
 
-**Status:** spec set complete (8 specs, reviewed); implementation has not started. Specs live
-under [`docs/specs/active/`](docs/specs/active/), the threat model under
+ExtCheckup is a free, open-source VS Code extension. Think of it as `npm audit` for your editor:
+it inventories every extension installed across VS Code and its forks (Cursor, VSCodium,
+Windsurf, Antigravity, Insiders, Server), reads each extension's manifest and bundled JavaScript,
+and produces a plain-English risk report — what each extension can do, why it got its score, and
+what the scan itself read, wrote, or sent.
+
+> **Status: early development — not yet released.** There is no Marketplace listing yet and the
+> extension has not been implemented. The sections below describe what it is being built to do.
+> Design documents live in [`docs/specs/`](docs/specs/README.md) and the threat model in
+> [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
+
+## The problem
+
+A VS Code extension is **not sandboxed**. Once installed it runs in the extension host with the
+editor's own permissions: it can read your files, environment variables and credentials, make
+network requests, and spawn processes. That trust is granted once, at install, and the extension
+runs on every launch afterward (MITRE ATT&CK
+[T1176.002, IDE Extensions](https://attack.mitre.org/techniques/T1176/002/)).
+
+- **Nothing built into the editor tells you what is already installed** and what it can do.
+  Marketplace review, publisher-trust dialogs, and package signing are install-time gates, not an
+  audit of the extensions sitting on your disk today.
+- **The marketplace is an active attack surface.** Public reporting in 2025–2026 documented
+  GlassWorm (self-propagating worm using invisible Unicode and blockchain C2), MaliciousCorgi
+  (extensions uploading opened files), IoliteLabs (a backdoor hidden inside a tampered npm
+  dependency), the Nx Console auto-update compromise (CVE-2026-48027), and a trojanized build of
+  Claude Code on Cursor.
+- **Every editor fork keeps its own extension folder.** Checking `~/.vscode/extensions` misses
+  whatever is installed in Cursor, Windsurf, VSCodium, or the other editors on the same machine —
+  exactly the blind spot a hidden extension wants.
+
+## What ExtCheckup does
+
+1. **Inventories the whole machine.** Discovers extensions across VS Code, Insiders, VSCodium,
+   Cursor, Windsurf, Antigravity, and VS Code Server (best-effort), including non-default profile
+   install lists and custom directories. It reports which roots were scanned, so a gap is visible
+   rather than silent.
+2. **Reads, never runs.** Parses each manifest and bundled JavaScript with a real JS parser
+   (acorn), falling back to text heuristics for bundles the parser cannot read. It never
+   `require`s, `import`s, `eval`s, or spawns anything from the code it audits.
+3. **Checks the manifest and dependency graph.** Broad activation (`*`, `onStartupFinished`),
+   `extensionPack` / `extensionDependencies` entries (including indirect delivery chains through
+   extensions you did not install directly), missing repositories, suspicious `0.0.x` versions,
+   and invalid manifests or `main` paths.
+4. **Scans the code for dangerous capabilities and obfuscation.**
+
+   | Signal | What it looks like | Severity |
+   |---|---|---|
+   | Child process execution | `child_process.exec` / `spawn` / `fork` (directly or via an aliased binding) | high |
+   | WebAssembly instantiation | `WebAssembly.instantiate` / `compile` and streaming variants | high |
+   | Runtime decryption | `crypto.createDecipheriv`, `crypto.subtle.decrypt` — the shape of a runtime-decrypted loader | high |
+   | Reads sensitive paths | References to `.ssh`, `.aws`, `.npmrc`, keychain, browser cookies/login data, wallet files | high |
+   | Invisible Unicode | Tag characters, long runs of variation selectors, zero-width characters used for steganography | high |
+   | Dynamic code | `eval(...)`, `new Function(...)` | medium |
+   | Dynamic require/import | `require(expr)` / `import(expr)` where the target is not a literal | medium |
+   | Network requests | `fetch`, `http(s).request`, `WebSocket`, raw sockets | medium |
+   | Hardcoded public IP | A public IPv4 literal in the code | medium |
+   | Large base64 blobs | Long base64 string literals or `Buffer.from(literal, 'base64')` | low |
+   | Filesystem writes | `fs.writeFile`, `rm`, `chmod`, `rename`, and similar | low |
+
+   Signals are aggregated once per extension, with file, line, match count, and a short
+   sanitized evidence snippet.
+5. **Optionally checks threat intelligence — off by default.** When you turn it on, ExtCheckup
+   checks extension identity against a public malicious-extension blocklist (no account or API
+   key needed) and can optionally fetch marketplace metadata (publisher verification, staleness,
+   install count) or use a keyed feed. A failed or malformed lookup is reported as **unknown**,
+   never as clean.
+6. **Scores every extension with reasons.** A fixed, deterministic 0–100 rubric turns findings
+   into a score and severity. Every point is attributed to a named finding, and dangerous
+   combinations escalate — for example, reading sensitive paths **and** making network requests.
+7. **Shows and exports the report.** A report panel in the editor (and Markdown or JSON export)
+   lists each extension with its score, severity, reasons, findings, and a **"What ExtCheckup
+   did"** section: roots scanned, files read/skipped, files written, and every network request
+   (empty on a default run).
+
+## How it works
+
+```
+discover installed extensions
+        → read manifests + build dependency graph
+        → static code scan (AST + text fallback)
+        → optional threat-intel + metadata lookup
+        → merge findings → deterministic score + reasons
+        → report panel / Markdown / JSON export
+```
+
+The scan is deterministic (same extensions and settings produce the same report) and offline by
+default. There is no AI in the loop by design: an auditor that cannot explain *why* it scored
+something is worse than useless.
+
+## Why trust ExtCheckup?
+
+ExtCheckup reads attacker-controlled code and renders attacker-controlled strings into an
+editor panel, so it is itself security-sensitive. Its controls are meant to be checkable, not
+taken on faith:
+
+| Question | Answer |
+|---|---|
+| **What does it read?** | Only extension directories under the roots it discovers (manifests and bundled JavaScript). It does not read your workspace files. |
+| **What does it write?** | A small cache in the extension's own storage (only when threat intel is enabled) and the report files you explicitly export. It never writes to extension directories. |
+| **What does it send?** | **Nothing by default.** Network access is off unless you enable threat intel. When enabled, only extension identity (`publisher.name`, and version where a feed supports it) is sent to the configured feed — never source code, file paths, or evidence. |
+| **What does it never do?** | Run on startup, execute extension code, write to extension directories, send telemetry, use `child_process`/`eval` on scanned code, or load remote assets in its report UI. |
+
+Additional properties:
+
+- **Machine-scoped settings.** Every ExtCheckup setting is machine-scoped, so a repository's
+  `.vscode/settings.json` cannot change what gets scanned, where reports go, or which endpoint is
+  contacted.
+- **Locked-down report UI.** The report panel runs under a strict Content Security Policy with no
+  remote resources, and every extension-supplied string (name, description, evidence, paths) is
+  escaped — a malicious manifest cannot inject into the editor.
+- **No telemetry, no account, no API key required.** The default blocklist lookup needs no
+  credentials; any optional keyed feed keeps its key in VS Code's `SecretStorage`.
+- **Verifiable releases.** Source is public and MIT-licensed. When a release ships, CI (never a
+  laptop) publishes from a protected tag with a build-provenance attestation and OIDC
+  authentication, and the GitHub Release includes the VSIX, its SHA-256, a per-file hash
+  manifest, and ExtCheckup's own self-scan report. A `verify-release` script rebuilds from the
+  tag and compares every packaged file against the published VSIX.
+
+The full threat model — including what ExtCheckup cannot protect itself from — is in
 [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 
-The problem, stated straight: a VS Code extension is **not sandboxed**. Once installed it
-runs in the extension host with the editor's own permissions — file reads, environment
-variables, network, and child processes. Trust is granted once, at install, and the extension
-runs on every launch afterward (MITRE ATT&CK [T1176.002, IDE Extensions](https://attack.mitre.org/techniques/T1176/002/)).
-Microsoft ships a one-time publisher-trust dialog and package signing, but **nothing built
-into the editor tells a developer what is already sitting there**.
+## Limitations
 
-The field is no longer empty [checked 2026-12]: Nifty Extension Audit (capability listing,
-scoring, allowlist), ExtGuard Audit (local scan, bundled threat DB), Extension Security
-Inspector (metadata review), extcheck (blocklist/registry check), and ShieldX all exist, most
-with low install counts. ExtCheckup's bet is depth: manifest capability + dependency graph,
-AST-based static scan with evidence, explainable scoring with combo escalation, and verifiable
+- **It flags; it does not certify.** Static analysis of minified or runtime-decrypted bundles is
+  heuristic. A clean report means "no known-bad signal found", not "safe". Unknown threat-intel
+  results are shown as *unknown*, never *safe* or *clean*.
+- **The public blocklist is identity-level.** It matches a whole `publisher.name`, not a specific
+  version. Version-level verdicts require an optional keyed feed. Absence from the blocklist is
+  not a clean bill of health.
+- **It is a point-in-time audit, not a firewall.** It does not block a future install or stop a
+  malicious update; install-time blocking is a different job (Socket Firewall, enterprise
+  proxies). It is also read-only: it will not disable or remove anything for you.
+- **Fork coverage is best-effort.** Paths are discovered and overridable; an editor not in the
+  default set is missed unless you add its extension directory. The report always lists which
+  roots were scanned.
+- **No runtime monitoring or signature verification.** It reads what is installed; it does not
+  sandbox an extension or re-verify Marketplace package signatures.
+- **VS Code family only.** It does not audit JetBrains, browser, or other editors' extensions.
+
+## Planned usage (v0.1)
+
+Not available yet — this is the intended surface. Once released, install it from the VS Code
+Extensions view (or the VSIX attached to the GitHub Release).
+
+- **Commands:** `ExtCheckup: Scan Installed Extensions`, `ExtCheckup: Show Last Report`,
+  `ExtCheckup: Export Report` (Markdown or JSON).
+- **Settings (all machine-scoped):**
+  - `extCheckup.roots` — extra extension directories to scan.
+  - `extCheckup.threatIntel.enabled` — master network switch (default `false`).
+  - `extCheckup.threatIntel.blocklistUrl` — blocklist endpoint (defaults to the public
+    Microsoft-hosted blocklist).
+  - `extCheckup.threatIntel.metadataEnabled` — marketplace metadata lookup (default `false`;
+    requires threat intel enabled).
+  - `extCheckup.scan.maxFileBytes`, `maxFilesPerExtension`, `maxTotalBytesPerExtension`,
+    `timeoutMs`, `concurrency` — resource caps.
+  - `extCheckup.severityThreshold` — hide extensions below a severity (`info` by default).
+  - `extCheckup.export.directory` — default export folder.
+- **Requirements:** VS Code 1.85 or newer (or a compatible fork). No account, no API key, no
+  telemetry.
+
+## Prior art
+
+Other extension auditors exist (checked December 2026): Nifty Extension Audit, ExtGuard Audit,
+Extension Security Inspector, extcheck, and ShieldX, most with low install counts. ExtCheckup's
+bet is depth: cross-fork inventory, manifest plus dependency-graph analysis, AST-based static
+scanning with evidence, explainable scoring with combination escalation, and verifiable
 provenance of the tool itself.
 
-This is not a hypothetical threat. [verified via public reporting, 2025-10 → 2026-10]:
+## Development
 
-- **GlassWorm** — self-propagating worm through VS Code/OpenVSX extensions, ~35,800 installs,
-  invisible-Unicode payload, Solana-blockchain C2, stole npm/GitHub/Git credentials and crypto
-  wallets.
-- **MaliciousCorgi** — two "AI coding" extensions, ~1.5M installs combined, base64-uploading
-  every opened file to remote servers.
-- **IoliteLabs** — Solidity extensions dormant since 2018, then backdoored in 2026 with the
-  payload hidden inside a tampered `pako` npm dependency.
-- **Nx Console** — malicious build shipped through auto-update; CISA KEV (CVE-2026-48027); used
-  to reach a GitHub employee and exfiltrate internal repositories.
-- **Claude Code on Cursor** — trojanized for ~11 hours, SSH backdoor, up to ~5,000 developers.
+Implementation has not started. The design baseline lives in
+[`docs/specs/`](docs/specs/README.md) and the threat model in
+[`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 
-**Language:** TypeScript — VS Code extension host (Node.js) plus a CSP-locked webview report.
-Specs 01–08, all under `src/`. [verified: TypeScript is the VS Code extension API language]
+## License
 
-## Specs (dependency order)
-
-| # | Spec | One-line summary |
-|---|------|------------------|
-| 01 | [`project-scaffold`](docs/specs/active/01-project-scaffold.md) | Repo layout, build/test/lint/typecheck/CI, the extension shell (manifest, commands, config), and the canonical shared types every later phase reads. |
-| 02 | [`extension-inventory`](docs/specs/active/02-extension-inventory.md) | Discover installed extensions across every editor fork and normalize each `package.json` into one `InstalledExtension` model; robust to missing/garbled manifests and duplicates. |
-| 03 | [`manifest-and-graph-analysis`](docs/specs/active/03-manifest-and-graph-analysis.md) | Manifest risk signals (broad activation, suspicious version, missing repository) plus the transitive `extensionDependencies`/`extensionPack` graph that catches indirect delivery. |
-| 04 | [`static-code-scan`](docs/specs/active/04-static-code-scan.md) | Parse bundled JS with a real parser and flag dangerous capabilities and obfuscation **without executing anything**; text heuristics as a fallback for unparseable bundles. |
-| 05 | [`threat-intel-and-metadata`](docs/specs/active/05-threat-intel-and-metadata.md) | Correlate extension identity against a zero-auth public blocklist and optional keyed feeds, plus marketplace metadata (publisher verification, staleness, install count); offline cache, fail-closed. |
-| 06 | [`risk-scoring`](docs/specs/active/06-risk-scoring.md) | Deterministic, explainable rubric that turns all findings into a per-extension score, with combo escalation (e.g. sensitive-path read + network call) and the `runScan` orchestrator. |
-| 07 | [`report-and-ui`](docs/specs/active/07-report-and-ui.md) | CSP-locked webview report, per-extension detail, and Markdown/JSON export; every manifest-derived string escaped so a malicious manifest cannot inject into our own UI. |
-| 08 | [`hardening-and-release`](docs/specs/active/08-hardening-and-release.md) | Worker isolation, privacy/resource/error hardening, the auditor's own STRIDE self-review and "why trust ExtCheckup" controls, self-scan, provenance-attested CI publish, `vsce` packaging, and the release checklist. |
-
-## Dependency graph
-
-```
-                 01 project-scaffold
-                         |
-                         v
-                 02 extension-inventory
-                         |
-        +----------------+----------------+
-        v                v                v
- 03 manifest+graph   04 code-scan    05 threat-intel
-        \                |                /
-         \               |               /
-          +--------------+--------------+
-                         v
-                 06 risk-scoring  (runScan orchestrator)
-                         |
-                         v
-                 07 report-and-ui
-                         |
-                         v
-                 08 hardening-and-release
-```
-
-03, 04, and 05 are independent of each other and all consume 02; 06 is the only phase that
-composes their outputs. 08 is cross-cutting and final.
-
-## Time estimate
-
-| Phase | Estimate |
-|-------|----------|
-| 01 project scaffold (toolchain + shell + types) | ~2 days |
-| 02 extension inventory (cross-fork discovery) | ~2 days |
-| 03 manifest + dependency graph | ~2–3 days |
-| 04 static code scan (the core) | ~5 days |
-| 05 threat intel + metadata + cache | ~3 days |
-| 06 risk scoring + orchestrator | ~2 days |
-| 07 report + webview UI | ~3–4 days |
-| 08 hardening + release | ~2–3 days |
-| **Total** | **~3 weeks part-time** |
-
-## Definition of done
-
-- All 8 specs implemented with their named tests green, `tsc --noEmit`, lint, and build passing.
-- `extCheckup.scan` inventories every detected fork on the machine, produces a report, and the
-  fixture corpus (below) matches its expected findings exactly.
-- A synthetic corpus entry shaped like GlassWorm (invisible Unicode + `eval` + base64 blob) is
-  flagged `critical`; a clean theme-shaped entry is not flagged above `info`.
-- A default-config report shows `activity.networkRequests: []` — the "What ExtCheckup did" section
-  proves no network was touched.
-- The webview renders a malicious `displayName`/`description` containing `<script>` as inert
-  text (no execution), verified by test.
-- The scanner **never executes extension code and never transmits extension source** — proven by
-  a test that spies on `child_process`, `eval`, and outbound `fetch`/`https`.
-- `vsce package` produces a VSIX that installs and runs from a clean profile.
-- `npm run self-scan` passes with ExtCheckup's own report published, and `npm run verify-release`
-  matches the published VSIX's per-file manifest.
-
-## Cross-Spec Seams & Interface Registry
-
-Defects cluster in the **seams**, not inside modules. Every shared contract has exactly one
-owner.
-
-| Shared Contract / Type / File | Canonical Owner | Consumer Specs | Contract Stability |
-|---|---|---|---|
-| `src/types.ts` — `ExtensionId`, `EditorFork`, `ExtensionManifest`, `InstalledExtension`, `Finding`, `FindingCode`, `Severity`, `DependencyGraph`, `ThreatMatch`, `MarketplaceMetadata`, `ExtensionRisk`, `RiskReason`, `ScanReport`, `ScanDiagnostic` | `01-project-scaffold.md` | `02`–`08` | **Frozen after 02**; additive changes only (new optional fields / new `FindingCode` members), never rename/remove |
-| `src/config.ts` — `ExtCheckupConfig`, `DEFAULT_CONFIG`, `readConfig()` | `01-project-scaffold.md` | `06`, `07`, `08` | Additive |
-| `package.json` `contributes` (commands + configuration keys) | `01-project-scaffold.md` | `06`, `07` | 01 creates; 06/07 add only the command/config keys they own, documented in their spec |
-| `src/commands.ts` — `scanHandler` stub | `01-project-scaffold.md` | body implemented by `06` | Signature frozen in 01 |
-| `src/commands.ts` — `showReportHandler`, `exportReportHandler` stubs | `01-project-scaffold.md` | bodies implemented by `07` | Signatures frozen in 01 |
-| `discoverExtensions()` — `src/inventory/index.ts` | `02-extension-inventory.md` | `06` | Stable |
-| `analyzeManifest()`, `buildDependencyGraph()`, `analyzeGraph()` — `src/analysis/manifest.ts`, `src/analysis/graph.ts` | `03-manifest-and-graph-analysis.md` | `06` | Stable |
-| `scanExtension()`, `ScanOptions` — `src/analysis/scanner.ts` | `04-static-code-scan.md` | `06` | Stable |
-| `ThreatIntelAdapter`, `enrichExtensions()` — `src/threat/` | `05-threat-intel-and-metadata.md` | `06` | Stable |
-| `scoreExtension()`, `runScan()` — `src/scoring/`, `src/scan.ts` | `06-risk-scoring.md` | `07` | Stable |
-| `renderReportHtml()`, `renderReportMarkdown()`, `renderReportJson()` — `src/report/` | `07-report-and-ui.md` | `07` command wiring, `08` release checks | Stable |
-
-**Ownership rule for `package.json`:** 01 creates the file with the full command + config
-surface. If a later spec needs a new setting, it adds the key and records it in this table —
-it does not restructure 01's contributions.
-
-## Differential Oracle Contract
-
-This project has a **fixture oracle** because the scanner's correctness is a set-membership
-question ("does the tool find exactly the signals a human curator says are there?"), not a
-numeric one. It is defined once here so every phase tests against the same semantics.
-
-- **Baseline (oracle):** `fixtures/corpus/<fixture>/` — synthetic extension directories (a
-  `package.json` + bundled JS + optional `node_modules/`), each paired with
-  `fixtures/expected/<fixture>.json`. The expected file lists, per extension, the exact set of
-  `FindingCode`s and their `Severity`, plus the expected `ExtensionRisk.severity`. Curated by
-  hand, reviewed like test code, and **never generated from the scanner** (that would make the
-  oracle agree with the bug).
-- **Candidate:** `runScan(fixturesRoot, { threatIntel: FixtureFeedAdapter, roots: [fixtureRoot] })`.
-- **Equivalence semantics:**
-  - **Finding sets:** exact set equality of `FindingCode` per extension (order-independent). A
-    missing expected code is a false negative; an extra code is a false positive; both fail.
-  - **Severity:** exact equality per code.
-  - **Score:** exact equality for fixtures that declare `expectedScore`; otherwise the
-    `ExtensionRisk.severity` bucket must match.
-  - **Threat intel:** the fixture adapter returns a fixed verdict table; no network is used.
-- **Execution bounds:** 10 s per fixture, deterministic (no clock/random/order dependence), no
-  filesystem writes, no network. Tests run the corpus in a stable sorted order.
-- **Anti-cheat rule:** a fixture is added **before** the rule that must catch it (red first).
-  Deleting or weakening a fixture to make the suite green is prohibited (AGENTS.md §5).
-
-## Honest note (what this tool can and cannot claim)
-
-1. **It flags, it does not certify.** Static analysis of minified or runtime-decrypted bundles is
-   heuristic. A clean report means "no known-bad signal found", not "safe". The UI and every
-   export must say so, and `THREAT_INTEL_UNKNOWN` must render as *unknown*, never *safe*.
-2. **The blocklist is identity-level.** The public blocklist matches a whole
-   `publisher.name`; it does not vouch for a version. A version-level verdict needs a keyed feed
-   (isMalicious) and is optional. Absence from the blocklist is not a clean bill of health.
-3. **Fork coverage is best-effort.** Paths are discovered and overridable; a fork not in the
-   default set is missed unless the user adds its directory. The report always lists which roots
-   were scanned so a gap is visible, not silent.
-4. **No AI, by design.** The tool is deterministic and offline-first. A supply-chain auditor that
-   cannot explain *why* it scored something is worse than useless.
-
-The auditor's own security posture (it reads attacker-controlled code and renders it into a
-webview) is specified in [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
+[MIT](LICENSE)

@@ -56,8 +56,10 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
 8. WHEN exporting Markdown, THE SYSTEM SHALL include the disclaimer, scan metadata (`generatedAt`,
    `toolVersion`, roots), summary counts, each extension's score/severity/reasons/findings, and
    diagnostics; **every** untrusted value — in headings, bullets, and table cells — SHALL pass
-   through `escapeMarkdown()` (backslash-escape Markdown/HTML metacharacters including `\`,
-   `` ` ``, `*`, `_`, `{`, `}`, `[`, `]`, `(`, `)`, `#`, `+`, `-`, `.`, `!`, `<`, `>`, `|`) so a
+   through `escapeMarkdown()`, which SHALL first replace CR/LF and other control characters with
+   a single space (so a value cannot break out of a heading, table row, or list item with
+   injected newlines) and then backslash-escape Markdown/HTML metacharacters including `\`,
+   `` ` ``, `*`, `_`, `{`, `}`, `[`, `]`, `(`, `)`, `#`, `+`, `-`, `.`, `!`, `<`, `>`, `|` so a
    value like `![x](https://host/pixel)` cannot become an image or link.
 9. WHEN exporting JSON, THE SYSTEM SHALL emit `JSON.stringify(report, null, 2)` — the complete
    `ScanReport` with no field dropped.
@@ -129,7 +131,7 @@ export function renderReportJson(report: ScanReport): string;
 
 // src/report/escape.ts
 export function escapeHtml(value: string): string;
-export function escapeMarkdown(value: string): string;   // escapes \ ` * _ { } [ ] ( ) # + - . ! < > |
+export function escapeMarkdown(value: string): string;   // flattens CR/LF/control chars to a space, then escapes \ ` * _ { } [ ] ( ) # + - . ! < > |
 export function safeJsonForScript(value: unknown): string; // escapes <, >, &
 
 // src/webview/panel.ts
@@ -212,6 +214,8 @@ and a disposal handler. On `onDidReceiveMessage`, it handles `openExternal` (htt
 - `emptyReportRendersEmptyState` (R11)
 - `filteredEmptyReportDoesNotClaimNothingFound` (R11)
 - `markdownExportEscapesImageAndLinkSyntax` (R8)
+- `markdownExportFlattensNewlinesInUntrustedValues` (R8) — e.g. a publisher containing
+  `\n\n# injected` or `\n| forged | row |` stays on one escaped line
 - `activitySectionShowsZeroNetworkByDefault` (R15)
 - `activitySectionListsFeedRequestsWhenEnabled` (R15)
 - `styleElementCarriesNonceAndCspAllowsIt` (R1)
@@ -221,18 +225,20 @@ and a disposal handler. On `onDidReceiveMessage`, it handles `openExternal` (htt
 - High-risk mutants to kill: dropping the escape call on one field (R2); accepting `http:` in
   the URL check (R4); rendering `unknown` as `clean` (R12); creating a second panel (R6);
   omitting the disclaimer (Acceptance); JSON export dropping `diagnostics` (R9); dropping the
-  Markdown escape on headings or bullets (R8); omitting the style nonce (R1); conflating
-  filtered-empty with discovered-empty (R11).
+  Markdown escape on headings or bullets (R8); omitting the newline flattening in
+  `escapeMarkdown` (R8); omitting the style nonce (R1); conflating filtered-empty with
+  discovered-empty (R11).
 
 ## Constraints
 - Dependencies: `01` (types, command stubs, config), `06` (`ScanReport` producer). Consumes
   `02`–`05` only through the report.
-- Backward compatibility: `renderReportHtml/Markdown/Json` signatures are the seam in the README
-  registry; 08 runs them against the release checklist.
+- Backward compatibility: `renderReportHtml/Markdown/Json` signatures are the seam in the
+  `docs/specs/README.md` registry; 08 runs them against the release checklist.
 - Oracle Contract: HTML/Markdown/JSON snapshots for the fixture corpus live under
   `fixtures/expected/`; the HTML snapshot asserts escaped payloads, not pixel output.
-- Security: implements THREAT-MODEL TM-04 (webview script injection) and TM-06 (path/markup
-  injection in exports); all URL opening is https-only.
+- Security: implements THREAT-MODEL TM-02 (webview script injection) and TM-11 (untrusted
+  manifest links/URLs); export escaping and evidence redaction (04 R9) cover the
+  report-injection surface; all URL opening is https-only.
 
 ## Context
 - VS Code Webview API — CSP, nonce, `postMessage`, `localResourceRoots`.
