@@ -1,5 +1,13 @@
 # ExtCheckup
 
+[![CI](https://github.com/SamuelIVX/extcheckup/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/SamuelIVX/extcheckup/actions/workflows/codeql.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/codeql.yml)
+[![Gitleaks](https://github.com/SamuelIVX/extcheckup/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/gitleaks.yml)
+[![SBOM](https://github.com/SamuelIVX/extcheckup/actions/workflows/sbom.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/sbom.yml)
+[![Publish Release](https://github.com/SamuelIVX/extcheckup/actions/workflows/publish.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/publish.yml)
+[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/samuelivx.extcheckup?label=Marketplace)](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Audit the editor extensions already installed on your machine — read-only, offline-first, and
 without ever executing a line of their code.**
 
@@ -9,10 +17,7 @@ Windsurf, Antigravity, Insiders, Server), reads each extension's manifest and bu
 and produces a plain-English risk report — what each extension can do, why it got its score, and
 what the scan itself read, wrote, or sent.
 
-> **Status: early development — not yet released.** There is no Marketplace listing yet and the
-> extension has not been implemented. The sections below describe what it is being built to do.
-> Design documents live in [`docs/specs/`](docs/specs/README.md) and the threat model in
-> [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
+Available on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup) and on [GitHub Releases](https://github.com/SamuelIVX/extcheckup/releases).
 
 ## The problem
 
@@ -147,13 +152,8 @@ The full threat model — including what ExtCheckup cannot protect itself from �
   sandbox an extension or re-verify Marketplace package signatures.
 - **VS Code family only.** It does not audit JetBrains, browser, or other editors' extensions.
 
-## Planned usage (v0.1)
+## Usage
 
-Not available yet — this is the intended surface. Once released, install it from the VS Code
-Extensions view (or the VSIX attached to the GitHub Release).
-
-- **Commands:** `ExtCheckup: Scan Installed Extensions`, `ExtCheckup: Show Last Report`,
-  `ExtCheckup: Export Report` (Markdown or JSON).
 - **Settings (all machine-scoped):**
   - `extCheckup.roots` — extra extension directories to scan.
   - `extCheckup.threatIntel.enabled` — master network switch (default `false`).
@@ -167,21 +167,3 @@ Extensions view (or the VSIX attached to the GitHub Release).
   - `extCheckup.export.directory` — default export folder.
 - **Requirements:** VS Code 1.85 or newer (or a compatible fork). No account, no API key, no
   telemetry.
-
-## Prior art
-
-Other extension auditors exist (checked December 2026): Nifty Extension Audit, ExtGuard Audit,
-Extension Security Inspector, extcheck, and ShieldX, most with low install counts. ExtCheckup's
-bet is depth: cross-fork inventory, manifest plus dependency-graph analysis, AST-based static
-scanning with evidence, explainable scoring with combination escalation, and verifiable
-provenance of the tool itself.
-
-## Development
-
-Implementation has not started. The design baseline lives in
-[`docs/specs/`](docs/specs/README.md) and the threat model in
-[`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
-
-## License
-
-[MIT](LICENSE)
