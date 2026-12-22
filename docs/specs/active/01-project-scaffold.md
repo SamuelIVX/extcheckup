@@ -48,7 +48,9 @@ their own.
 3. WHEN a configuration setting is unset, THE SYSTEM SHALL apply the documented default from
    `DEFAULT_CONFIG`.
 4. WHEN a configuration setting is the wrong type or out of range, THE SYSTEM SHALL fall back to
-   the default and record a `ScanDiagnostic` of level `warn`, rather than throwing.
+   the default and record a `ScanDiagnostic` of level `warn`, rather than throwing. The empty
+   string is a valid sentinel for `extCheckup.export.directory` (07 resolves it to the user's
+   home directory), not an invalid value.
 5. WHEN the extension activates, THE SYSTEM SHALL register each of the three commands exactly
    once and SHALL return a disposable subscription for each.
 6. WHEN a command is invoked before its owning phase implements the handler, THE SYSTEM SHALL
@@ -77,7 +79,8 @@ their own.
    version check.
 2. WHEN a configuration value is `null`, an empty string, a negative number, or a number above
    its documented maximum, THE SYSTEM SHALL substitute the default and emit one `warn`
-   diagnostic naming the key (R4).
+   diagnostic naming the key (R4) — except `extCheckup.export.directory`, where the empty
+   string is a valid sentinel meaning the user's home directory and emits no warning.
 3. WHEN `severityThreshold` is not one of `info|low|medium|high|critical`, THE SYSTEM SHALL
    default to `info`.
 4. WHEN `concurrency` is `0` or non-integer, THE SYSTEM SHALL substitute the default (`4`) and
@@ -191,7 +194,7 @@ export interface ExtensionId {
   readonly name: string;      // lowercased
   readonly version: string;   // verbatim manifest version
 }
-export function extensionKey(id: ExtensionId): string; // `${publisher}.${name}@${version}`
+export function extensionKey(id: ExtensionId): string; // JSON.stringify([publisher, name, version]) — unambiguous, collision-free
 
 export type EditorFork =
   | 'vscode' | 'vscode-insiders' | 'vscode-oss' | 'cursor'
@@ -217,11 +220,19 @@ export interface InstalledExtension {
   readonly displayName: string;
   readonly description: string;
   readonly installDir: string;   // absolute, realpath'd
-  readonly installationKey: string; // `${extensionKey(id)}::${installDir}` — unique per installation
+  readonly installationKey: string; // JSON.stringify([extensionKey(id), installDir]) — unique, unambiguous per installation
   readonly manifestPath: string; // <installDir>/package.json
   readonly mainEntry: string | null;
   readonly manifest: ExtensionManifest;
   readonly fork: EditorFork;
+  readonly rootPath: string;     // realpath of the discovered root this installation lives under (dependency-resolution scope)
+}
+
+export interface ScannedRoot {
+  readonly path: string;          // realpath of the probed root
+  readonly fork: EditorFork;
+  readonly exists: boolean;
+  readonly extensionCount: number;
 }
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
@@ -315,7 +326,7 @@ export interface ScanActivity {
 export interface ScanReport {
   readonly generatedAt: string; // ISO
   readonly toolVersion: string;
-  readonly roots: readonly string[];
+  readonly roots: readonly ScannedRoot[]; // every probed root with exists/extensionCount
   readonly discovered: number; // installations discovered before threshold filtering
   readonly extensions: readonly ExtensionRisk[];
   readonly summary: { readonly total: number } & Record<Severity, number>;

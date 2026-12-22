@@ -47,18 +47,23 @@ transitive delivery paths across the installed set.
 3. WHEN `buildDependencyGraph(extensions)` runs, THE SYSTEM SHALL create one node per
    `installationKey`, and for every `extensionDependencies` and `extensionPack` entry create an
    edge whose `to` resolves to an installation with the matching `publisher.name` **among
-   installations in the source installation's `fork`** (only those are visible to the source
-   editor) — highest installed version when several exist, and if several installations share
-   that version, the lexicographically smallest `installationKey`. When no installation with
-   that id exists in the source's fork, the edge SHALL point to the raw id with
-   `resolved: false` (an installation in another fork does not satisfy the dependency).
+   installations under the source installation's `rootPath`** (the same discovered root — one
+   editor installation or one custom `extCheckup.roots` directory; only those are visible to
+   the source editor) — highest installed version when several exist, and if several
+   installations share that version, the lexicographically smallest `installationKey`. When no
+   installation with that id exists under the source's `rootPath`, the edge SHALL point to the
+   raw id with `resolved: false` (an installation in another fork or another custom root does
+   not satisfy the dependency).
 4. WHEN an extension is the target of at least one resolved edge, THE SYSTEM SHALL emit
    `TRANSITIVE_DEPENDENCY` (medium) on that extension, naming in `detail` up to 10 delivery
    paths from the declaring root installation(s) to the target (e.g. `A → B → C`), whether the
-   final edge was a dependency or a pack entry. Paths SHALL be enumerated in deterministic
-   order (roots by `installationKey` asc, edges by target key asc) under a hard work cap of
-   10,000 visited path prefixes per target; it SHALL NOT compute an exact total, which can be
-   factorial on dense graphs. When more than 10 paths exist, or the work cap is reached,
+   final edge was a dependency or a pack entry. Direct resolved edges into the target SHALL be
+   retained first — one path per direct source, sources in `installationKey` asc order — so a
+   direct delivery edge is never lost when the work cap is hit; remaining paths are enumerated
+   in deterministic order (roots by `installationKey` asc, edges by target key asc) under a
+   hard work cap of 10,000 visited path prefixes per target; it SHALL NOT compute an exact
+   total, which can be factorial on dense graphs. When more than 10 paths exist, or the work
+   cap is reached,
    `detail` SHALL state a lower bound ("showing first 10 of at least N paths"; "enumeration
    stopped at the cap, at least N paths") instead of an exact count. The path SHALL be in the
    finding itself so the chain stays visible when intermediate extensions are filtered out by
@@ -75,10 +80,11 @@ transitive delivery paths across the installed set.
    lexicographically smallest `installationKey` is first (direction preserved).
 7. WHEN `buildDependencyGraph` receives an empty list, THE SYSTEM SHALL return an empty graph
    and no findings.
-8. WHEN the same `publisher.name` is installed at multiple versions in one fork, THE SYSTEM
-   SHALL resolve edges from that fork to the highest version and SHALL NOT create duplicate
-   edges to each version. Two installations of the same version in different forks are distinct
-   nodes; an edge resolves to exactly one of them by the R3 tie-break.
+8. WHEN the same `publisher.name` is installed at multiple versions under one `rootPath`, THE
+   SYSTEM SHALL resolve edges from that root to the highest version and SHALL NOT create
+   duplicate edges to each version. Two installations of the same version under different roots
+   (forks or custom roots) are distinct nodes; an edge resolves to exactly one of them by the
+   R3 tie-break.
 9. WHEN analysis completes, THE SYSTEM SHALL return findings grouped by `installationKey` in a
    `ReadonlyMap`, with each installation's findings sorted deterministically, and SHALL return
    diagnostics (malformed dependency ids, cycle-cap truncation) alongside the findings in the
@@ -100,10 +106,10 @@ transitive delivery paths across the installed set.
 6. WHEN `version` is `0.0.10`, THE SYSTEM SHALL still match `^0\.0\.\d+$`; when it is `0.1.0`,
    THE SYSTEM SHALL NOT.
 7. WHEN `repository` is an object without `url`, THE SYSTEM SHALL treat it as missing.
-8. WHEN an extension depends on an id that is installed only in a different fork, THE SYSTEM
-   SHALL leave the edge unresolved (`resolved: false`) and emit `MISSING_DEPENDENCY` for a
-   dependency (no finding for a pack entry) — the other fork's installation is not visible to
-   the source editor.
+8. WHEN an extension depends on an id that is installed only in a different fork or a
+   different custom root, THE SYSTEM SHALL leave the edge unresolved (`resolved: false`) and
+   emit `MISSING_DEPENDENCY` for a dependency (no finding for a pack entry) — the other
+   root's installation is not visible to the source editor.
 9. WHEN delivery-path enumeration reaches the 10,000-prefix work cap, THE SYSTEM SHALL stop
    enumerating, keep the first 10 paths in deterministic order, report the lower bound in
    `detail` (R4), emit an `info` diagnostic naming the target, and continue with the rest of
@@ -114,8 +120,8 @@ transitive delivery paths across the installed set.
 - `*` yields only `ACTIVATION_BROAD`, not `ACTIVATION_STARTUP` (R2).
 - A three-node chain A→B→C yields `TRANSITIVE_DEPENDENCY` on B and C, and C's `detail` names
   `A → B → C` (R4).
-- A dependency installed only in another fork is unresolved and emits `MISSING_DEPENDENCY`
-  (R3, Failure 8).
+- A dependency installed only in another fork or another custom root is unresolved and emits
+  `MISSING_DEPENDENCY` (R3, Failure 8).
 - An unresolved `extensionDependencies` yields `MISSING_DEPENDENCY`; an unresolved
   `extensionPack` does not (R5).
 - A→B→A yields `DEPENDENCY_CYCLE` on both and terminates (R6).
@@ -126,6 +132,8 @@ transitive delivery paths across the installed set.
 - A dense graph whose simple-path count would be huge terminates within the 10,000-prefix cap,
   lists the first 10 paths deterministically, and reports a lower bound rather than an exact
   total (R4, Failure 9).
+- A direct edge to the target is retained even when an earlier sorted branch exhausts the
+  10,000-prefix cap before DFS reaches it (R4).
 - Findings are sorted deterministically across runs (R9).
 
 ## Design
@@ -153,17 +161,18 @@ export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult;
 ```
 
 **Resolution rule:** `extensionDependencies` / `extensionPack` entries are `publisher.name`
-strings (no version). Index installations by `publisher.name` → `fork` → highest version; an
-edge resolves only against installations in the source installation's `fork` (the source
-editor can only load those), to that version's installation (smallest `installationKey` on a
-tie), else keeps the raw string with `resolved: false`.
+strings (no version). Index installations by `publisher.name` → `rootPath` → highest version; an
+edge resolves only against installations under the source installation's `rootPath` (the
+source editor can only load its own extensions directory), to that version's installation
+(smallest `installationKey` on a tie), else keeps the raw string with `resolved: false`.
 
-**Delivery-path enumeration:** for each target, DFS from every resolved root in `installationKey`
-order over resolved edges, visiting simple paths in sorted-neighbor order, keeping the first 10
-paths that end at the target and counting every visited prefix against a 10,000 cap per target.
-A `truncated` flag (more than 10 paths found or the cap hit) switches the `detail` wording to a
-lower bound (`at least N`) and adds the Failure 9 diagnostic; retained paths are sorted
-lexicographically before formatting.
+**Delivery-path enumeration:** for each target, first add every direct resolved edge into the
+target as a one-hop path (sources sorted by `installationKey`), then DFS from every resolved
+root in `installationKey` order over resolved edges, visiting simple paths in sorted-neighbor
+order, keeping the first 10 distinct paths that end at the target and counting every visited
+prefix against a 10,000 cap per target. A `truncated` flag (more than 10 paths found or the cap
+hit) switches the `detail` wording to a lower bound (`at least N`) and adds the Failure 9
+diagnostic; retained paths are sorted lexicographically before formatting.
 
 **Cycle enumeration:** Johnson's algorithm over the simple directed graph (nodes =
 `installationKey`), bounded at 200 cycles per graph; report each simple cycle once
@@ -197,6 +206,8 @@ member installation.
 - `transitiveDependencyOnTarget` (R4)
 - `transitiveDependencyNamesFullPath` (R4)
 - `transitiveDependencyPathsBoundedAndDeterministic` (R4, Failure 9)
+- `directDeliveryEdgeSurvivesPrefixCap` (R4)
+- `customRootsAreIsolatedForDependencyResolution` (R3, Failure 8)
 - `unresolvedPackIsNotAFinding` (R5)
 - `malformedDependencyIdYieldsDiagnostic` (Failure 2)
 - `cycleDetectedOncePerMemberAndTerminates` (R6, Failure 3–4)
@@ -204,12 +215,13 @@ member installation.
 - `emptyInputYieldsEmptyGraph` (R7)
 - `findingsSortedDeterministically` (R9)
 - High-risk mutants to kill (existing list, plus cycle cap off-by-one and edge resolution
-  ignoring fork scope): activation subsumption check dropped (emits both `ACTIVATION_BROAD` and
+  ignoring `rootPath` scope): activation subsumption check dropped (emits both `ACTIVATION_BROAD` and
   `ACTIVATION_STARTUP` for `activationEvents: ['*']`, R2); version regex missing the `$` anchor
   (would match `0.0.1-beta`); cycle walk lacking a visited set (would loop); unresolved-pack
   mistakenly emitting `MISSING_DEPENDENCY` (R5); `TRANSITIVE_DEPENDENCY` naming only the direct
   parent instead of the full path (R4); delivery-path walk without the work cap or reporting
-  an exact count after truncation (R4, Failure 9).
+  an exact count after truncation (R4, Failure 9); direct-edge seeding dropped so a direct
+  delivery edge is lost when the prefix cap hits (R4).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

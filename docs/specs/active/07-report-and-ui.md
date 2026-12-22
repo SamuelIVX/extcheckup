@@ -50,9 +50,10 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
    `ExtCheckup: Scan Extensions` and SHALL NOT open a panel.
 6. WHEN `showReportHandler` runs with a stored report, THE SYSTEM SHALL create the panel or
    reveal and update the existing one (one panel instance only), with the same CSP and nonce.
-7. WHEN `exportReportHandler` runs, THE SYSTEM SHALL prompt for a format (Markdown / JSON), write
-   UTF-8 to `config.exportDirectory` as `extcheckup-report-<YYYYMMDD-HHmmss>.<ext>`, create the
-   directory if needed, and show a notification with the path and an "Open" action.
+7. WHEN `exportReportHandler` runs, THE SYSTEM SHALL prompt for a format (Markdown / JSON), resolve
+   the output directory as `config.exportDirectory` or `os.homedir()` when it is the empty
+   sentinel (01's default), write UTF-8 there as `extcheckup-report-<YYYYMMDD-HHmmss>.<ext>`,
+   create the directory if needed, and show a notification with the path and an "Open" action.
 8. WHEN exporting Markdown, THE SYSTEM SHALL include the disclaimer, scan metadata (`generatedAt`,
    `toolVersion`, roots), summary counts, each extension's score/severity/reasons/findings, and
    diagnostics; **every** untrusted value — in headings, bullets, and table cells — SHALL pass
@@ -61,9 +62,11 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
    → `\uXXXX` (literal backslash-u-hex) — so no raw newline or control character survives (a
    value cannot break out of a heading, table row, or list item) while distinct inputs stay
    distinguishable (`/tmp/ext\nstore` and `/tmp/ext store` export differently); it SHALL then
-   backslash-escape `\` first and the Markdown/HTML metacharacters `` ` ``, `*`, `_`, `{`, `}`,
-   `[`, `]`, `(`, `)`, `#`, `+`, `-`, `.`, `!`, `<`, `>`, `|` so a value like
-   `![x](https://host/pixel)` cannot become an image or link. JSON export keeps the raw strings.
+   backslash-escape `\` first, replace `&` with `&amp;` (so `/tmp/a&amp;b` renders as the
+   literal path and stays distinguishable from `/tmp/a&b`), and backslash-escape the
+   Markdown/HTML metacharacters `` ` ``, `*`, `_`, `{`, `}`, `[`, `]`, `(`, `)`, `#`, `+`, `-`,
+   `.`, `!`, `<`, `>`, `|` so a value like `![x](https://host/pixel)` cannot become an image or
+   link. JSON export keeps the raw strings.
 9. WHEN exporting JSON, THE SYSTEM SHALL emit `JSON.stringify(report, null, 2)` — the complete
    `ScanReport` with no field dropped.
 10. WHEN displaying severity, THE SYSTEM SHALL show a text label (`critical`, `high`, `medium`,
@@ -81,8 +84,10 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
     `<button>` controls, visible focus, keyboard-operable filters, and an `aria-live` region for
     the filtered-result count.
 15. WHEN rendering HTML or Markdown, THE SYSTEM SHALL include a **"What ExtCheckup did"** activity
-    section from `report.activity`: roots scanned, files read / skipped and bytes read, files
-    written, threat-intel/metadata requested state, and the network-request list. When
+    section from `report.activity`: roots scanned with fork, existence, and extension count from
+    `report.roots` (`exists: false` SHALL render as "not found", never omitted), files read /
+    skipped and bytes read, files written, threat-intel/metadata requested state, and the
+    network-request list. When
     `activity.filesSkippedLowerBound` is true, the skipped count SHALL render as `≥ N` (never a
     bare exact number). When `networkRequests` is empty it SHALL read "No network requests were
     made during this scan." — never omit the section.
@@ -121,6 +126,11 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
 - `THREAT_INTEL_UNKNOWN` renders as "Unknown — feed unavailable" and never as "safe"/"clean"
   (R12).
 - Keyboard/focus/ARIA checks pass on the rendered markup (R14).
+- With the default empty `exportDirectory`, export writes under the mocked home directory and
+  never attempts to create an empty path (R7).
+- Markdown export renders a root named `/tmp/a&amp;b` as the literal path `/tmp/a&amp;b`
+  (distinct from `/tmp/a&b`), and renders a missing root as "not found" with its count (R8,
+  R15).
 
 ## Design
 ```ts
@@ -135,7 +145,7 @@ export function renderReportJson(report: ScanReport): string;
 
 // src/report/escape.ts
 export function escapeHtml(value: string): string;
-export function escapeMarkdown(value: string): string;   // encodes control chars visibly (\r \n \t \uXXXX), then escapes \ ` * _ { } [ ] ( ) # + - . ! < > |
+export function escapeMarkdown(value: string): string;   // encodes control chars visibly (\r \n \t \uXXXX), then escapes \, replaces & with &amp;, and escapes ` * _ { } [ ] ( ) # + - . ! < > |
 export function safeJsonForScript(value: unknown): string; // escapes <, >, &
 
 // src/webview/panel.ts
@@ -166,9 +176,9 @@ and a disposal handler. On `onDidReceiveMessage`, it handles `openExternal` (htt
 **Commands (`src/commands.ts` bodies).**
 - `showReportHandler`: read `context.workspaceState.get<ScanReport>('extCheckup.lastReport')`,
   validate minimal shape, call `showReportPanel`.
-- `exportReportHandler`: QuickPick `['Markdown', 'JSON']`; default directory
-  `config.exportDirectory` (created if missing); atomic write (`.tmp` then `rename`); notification
-  with `Open` → `vscode.window.showTextDocument`.
+- `exportReportHandler`: QuickPick `['Markdown', 'JSON']`; output directory
+  `config.exportDirectory || os.homedir()` (created if missing); atomic write (`.tmp` then
+  `rename`); notification with `Open` → `vscode.window.showTextDocument`.
 - The scan handler (owned by 06) stores the report via `workspaceState.update('extCheckup.lastReport',
   report)` and then calls `showReportHandler` to display it.
 
@@ -233,6 +243,9 @@ and a disposal handler. On `onDidReceiveMessage`, it handles `openExternal` (htt
   omitting the disclaimer (Acceptance); JSON export dropping `diagnostics` (R9); dropping the
   Markdown escape on headings or bullets (R8); omitting control-character encoding in
   `escapeMarkdown` (R8); flattening control chars to a space instead of encoding them (R8);
+  not escaping `&` to `&amp;` so `/tmp/a&amp;b` collapses to `/tmp/a&b` (R8); writing to the
+  literal empty export path instead of the home directory (R7); omitting missing roots from the
+  activity section (R15);
   omitting the style nonce (R1); conflating filtered-empty with discovered-empty (R11).
 
 ## Constraints

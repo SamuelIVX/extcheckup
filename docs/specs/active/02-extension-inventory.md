@@ -59,8 +59,9 @@ manifest normalization; every later analysis phase consumes its output.
    root (R4, R10) — a profile pinning an older version is a real installation, not a duplicate.
 8. WHEN resolving an extension directory or its manifest, THE SYSTEM SHALL `realpath` both the
    extension directory and its `package.json` and SHALL skip (with a `warn` diagnostic) any
-   entry whose real extension directory or manifest path is not contained under the root's
-   `realpath`.
+   entry whose real extension directory is not contained under the root's `realpath`, or whose
+   manifest path is not contained under the resolved `installDir`'s `realpath` (so a manifest
+   symlink cannot borrow a sibling extension's manifest even within the same root).
 9. WHEN a manifest declares `main`, THE SYSTEM SHALL resolve it against `installDir`; if the
    resolved path escapes `installDir` or does not exist, THE SYSTEM SHALL set `mainEntry` to
    `null` (the escaping case also records a `warn` diagnostic).
@@ -79,6 +80,9 @@ manifest normalization; every later analysis phase consumes its output.
 14. WHEN falling back to directory scanning in a root that has a `.obsolete` file, THE SYSTEM
     SHALL skip directories named in `.obsolete` (uninstalled remnants), and SHALL record an
     `info` diagnostic for each skipped directory.
+15. WHEN discovery records an installation, THE SYSTEM SHALL set `rootPath` to the realpath of
+    the discovered root it lives under; keys SHALL be built with 01's `extensionKey` /
+    `installationKey` encodings (unambiguous, collision-free).
 
 ## Failure Modes & Edge Cases
 1. WHEN `homeDir` is empty or the home directory has a trailing separator, THE SYSTEM SHALL
@@ -119,7 +123,8 @@ manifest normalization; every later analysis phase consumes its output.
 - Two profiles in one fork referencing two different versions of the same extension yield two
   installations (R4, R7, R10).
 - A symlinked extension dir pointing outside the root is skipped with a diagnostic (R8).
-- A `package.json` symlink pointing outside the root is skipped with a diagnostic (R8).
+- A `package.json` symlink pointing outside the root — or to a sibling extension's manifest
+  inside the same root — is skipped with a diagnostic (R8).
 - A `main` of `../../evil.js` yields `mainEntry: null` and a `warn` diagnostic (R9).
 - Output is sorted by `extensionKey` then `installationKey` and unique by `installationKey`
   (R10, R11).
@@ -141,12 +146,7 @@ export interface DiscoverOptions {
   readonly env?: NodeJS.ProcessEnv;      // default: process.env
   readonly defaultRoots?: readonly RootSpec[]; // injectable for tests
 }
-export interface ScannedRoot {
-  readonly path: string;
-  readonly fork: EditorFork;
-  readonly exists: boolean;
-  readonly extensionCount: number;
-}
+// ScannedRoot is defined in 01's src/types.ts (path, fork, exists, extensionCount).
 export interface DiscoverResult {
   readonly extensions: readonly InstalledExtension[];
   readonly roots: readonly ScannedRoot[];
@@ -190,9 +190,12 @@ shape is [assumed].
 
 **Containment** (`src/inventory/manifest.ts`): `const root = await realpath(rootPath)`; for each
 candidate `const real = await realpath(candidate)`; skip unless `real === root ||
-real.startsWith(root + sep)`. The same check is applied to `<installDir>/package.json` after
-`realpath` so a manifest symlink cannot pull in a sibling extension's manifest. This is the
-single chokepoint that enforces TM-10.
+real.startsWith(root + sep)`. The manifest is then checked against the resolved `installDir`
+itself: `const dir = await realpath(installDir)`; `const manifest = await realpath(dir +
+'/package.json')`; skip unless `manifest === dir || manifest.startsWith(dir + sep)` — so a
+manifest symlink cannot pull in a sibling extension's manifest even inside the same root. This
+is the single chokepoint that enforces TM-10. Each installed extension records `rootPath =
+root`.
 
 ## Current State
 - Fork extension paths: see the table above; the five mainstream ones are [verified] from public

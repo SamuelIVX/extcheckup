@@ -42,15 +42,17 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 2. WHEN a file is larger than `maxFileBytes`, THE SYSTEM SHALL skip it, increment `filesSkipped`,
    set `truncated: true`, record a `warn` diagnostic naming the path, and continue.
 3. WHEN enumeration reaches `maxFilesPerExtension`, THE SYSTEM SHALL stop walking immediately
-   (it SHALL NOT continue enumerating solely to count remaining candidates), add the candidates
-   already observed but left unscanned to `filesSkipped`, set `filesSkippedLowerBound: true`,
-   set `truncated: true`, record a `warn` diagnostic naming the cap, and return the findings
-   gathered so far. WHEN reading would exceed `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop
-   reading at the cap, add the exact number of candidates left unscanned (the candidate list is
-   already complete) to `filesSkipped`, set `truncated: true`, record a `warn` diagnostic, and
-   return the findings gathered so far. Skips observed directly (oversize file, escaping
-   symlink, unreadable entry) SHALL be counted exactly and SHALL NOT set
-   `filesSkippedLowerBound`.
+   (it SHALL NOT continue enumerating solely to count remaining candidates), keep the first
+   `maxFilesPerExtension` candidates (sorted lexicographically), add any further entries
+   observed but not collected to `filesSkipped`, set `filesSkippedLowerBound: true`, set
+   `truncated: true`, record a `warn` diagnostic naming the cap, and then **scan the collected
+   candidates** before returning (a collected candidate is never dropped unscanned because of
+   the count cap; it may still be skipped for bytes or time). WHEN reading would exceed
+   `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop reading at the cap, add the exact number
+   of candidates left unscanned (the candidate list is already complete) to `filesSkipped`, set
+   `truncated: true`, record a `warn` diagnostic, and return the findings gathered so far.
+   Skips observed directly (oversize file, escaping symlink, unreadable entry) SHALL be counted
+   exactly and SHALL NOT set `filesSkippedLowerBound`.
 4. WHEN the elapsed time exceeds `timeoutMs`, THE SYSTEM SHALL stop at the next deadline check
    (before each file, and every 1,000 AST nodes during traversal), set `timedOut: true`, record
    a `warn` diagnostic, and return partial findings. A single synchronous acorn parse cannot be
@@ -74,17 +76,21 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
    (e.g. `eval("…")`), so arbitrary literal-embedded credentials (such as a short base64
    `Basic <token>` argument) can never appear; the finding still names the rule, file, line,
    and match count;
-   (b) for text-fallback evidence, known credential prefixes regardless of length (`sk_live_`,
-   `sk_test_`, `rk_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `glpat-`, `xox[baprs]-`,
-   `AKIA`, `AIza`, `npm_`, `eyJ`), a `Basic <base64>` token, and any high-entropy run ≥ 20 chars
-   → `[redacted]`;
+   (b) for text-fallback evidence, render the matched construct **structurally** too: the
+   fallback matcher replaces the contents of every string/template literal it reports with `…`
+   (e.g. `eval("…")`) before evidence is built, so arbitrary literal contents (such as
+   `eval("rosebud7")` or a short credential) never reach `evidence` or `detail`; it additionally
+   redacts known credential prefixes regardless of length (`sk_live_`, `sk_test_`, `rk_`,
+   `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `glpat-`, `xox[baprs]-`, `AKIA`, `AIza`,
+   `npm_`, `eyJ`), a `Basic <base64>` token, and any high-entropy run ≥ 20 chars → `[redacted]`;
+   when a fallback excerpt cannot be rendered structurally, it SHALL be omitted entirely;
    (c) when the line matches a credential-assignment pattern
    (`password|secret|token|api[_-]?key|authorization` followed by `:`/`=`/quote) or was matched
    by `READS_SENSITIVE_PATH`/`CRYPTO_DECRYPT`, the raw excerpt SHALL be omitted entirely and
    replaced by `[redacted: sensitive line]`.
 10. WHEN the extension contains no scannable files (no `.js`/`.mjs`/`.cjs` files and no
     non-JS `mainEntry` to scan as text), THE SYSTEM SHALL return empty findings and
-    `filesScanned: 0` without error.
+    `filesRead: 0` without error.
 11. WHEN scanning, THE SYSTEM SHALL NOT invoke `require`, `import`, `eval`, `new Function`,
     or any `child_process` method on scanned content.
 12. WHEN the same extension is scanned twice with the same options, THE SYSTEM SHALL return
@@ -98,7 +104,8 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 ## Failure Modes & Edge Cases
 1. WHEN a JS file contains invalid UTF-8, THE SYSTEM SHALL decode with replacement characters
    and continue (invisible-Unicode detection still runs on the decoded text).
-2. WHEN a file is empty or whitespace-only, THE SYSTEM SHALL skip analysis for it silently.
+2. WHEN a file is empty or whitespace-only, THE SYSTEM SHALL skip analysis for it silently;
+   it still counts in `filesRead`/`bytesRead` because it was read and decoded.
 3. WHEN a minified bundle is too large to parse quickly, THE SYSTEM SHALL fall back to text
    rules and still enforce the wall-clock budget.
 4. WHEN a regex rule would backtrack catastrophically, THE SYSTEM SHALL not contain one: every
@@ -128,8 +135,11 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
   the matching stat/diagnostic and still terminate; the oversize file increments `filesSkipped`
   exactly; the file-count cap stops enumeration, counts only observed candidates, and sets
   `filesSkippedLowerBound: true` (R2–R4).
-- A file with no JS and no `mainEntry` yields `filesScanned: 0`; a non-JS `mainEntry` is
+- A file with no JS and no `mainEntry` yields `filesRead: 0`; a non-JS `mainEntry` is
   scanned as text (R10, Failure 8).
+- With `maxFilesPerExtension: 1`, the single collected candidate is still scanned and its
+  finding is reported (R3).
+- A whitespace-only file increments `filesRead`/`bytesRead` and produces no findings (Failure 2).
 - A symlinked file outside the root is skipped (R5).
 - A spy on `child_process`, `eval`, and `new Function` is never called during a scan (R11).
 - Two runs return deep-equal findings and stats (R12).
@@ -138,7 +148,8 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 - A short `sk_live_` key and a credential-assignment line never appear in evidence; the latter
   becomes `[redacted: sensitive line]` (R9). AST-derived evidence for `eval("Basic
   dXNlcjpwYXNz")` renders as `eval("…")` with no literal contents (R9); text-fallback evidence
-  redacts a `Basic <base64>` token (R9).
+  for the unparseable line `eval("rosebud7"); @` renders structurally as `eval("…")` — the
+  literal never appears (R9).
 - A single emoji variation selector and a family emoji ZWJ sequence do not emit
   `INVISIBLE_UNICODE` (Failure 7, R13).
 - An AST walk on a large synthetic file stops at the deadline check with `timedOut: true` (R4).
@@ -161,10 +172,10 @@ export interface ScanOptions {
   }) => void;
 }
 export interface ScanStats {
-  readonly filesScanned: number;
+  readonly filesRead: number;     // files opened and decoded (incl. whitespace-only, read but not analyzed)
   readonly filesSkipped: number;  // exact for observed skips; lower bound if filesSkippedLowerBound
   readonly filesSkippedLowerBound: boolean; // true when enumeration stopped at maxFilesPerExtension
-  readonly bytesScanned: number;
+  readonly bytesRead: number;     // decoded bytes of filesRead
   readonly truncated: boolean;
   readonly timedOut: boolean;
 }
@@ -215,11 +226,14 @@ line matches a credential-assignment pattern or comes from a sensitive-path/cryp
 `[redacted: sensitive line]` (no raw excerpt); (2) replace known credential prefixes
 (`sk_live_…`, `ghp_…`, `AKIA…`, `eyJ…`, etc.), `Basic <base64>` tokens, and high-entropy runs
 ≥ 20 chars (`/[A-Za-z0-9+/_-]{20,}={0,2}/g`, `/[0-9a-f]{20,}/gi`) with `[redacted]`; (3) strip
-C0 control characters, collapse whitespace, truncate to 120 chars with `…`. Separately,
-AST-derived evidence is rendered structurally: the walker emits the matched call/identifier
-with every string, template, and regex literal replaced by `…` (e.g. `eval("…")`), so literal
-contents never reach `sanitizeEvidence` or `detail`. Marked `SECURITY:` and tested against a
-short-key fixture and a `Basic` credential literal.
+C0 control characters, collapse whitespace, truncate to 120 chars with `…`. Both evidence
+paths are rendered **structurally** so literal contents never reach `sanitizeEvidence` or
+`detail`: the AST walker emits the matched call/identifier with every string, template, and
+regex literal replaced by `…` (e.g. `eval("…")`), and the text-fallback matcher emits the
+matched construct with every string/template literal's contents replaced by `…` before
+evidence is built (a fallback excerpt that cannot be rendered structurally is omitted). Marked
+`SECURITY:` and tested against a short-key fixture, a `Basic` credential literal, and the
+unparseable `eval("rosebud7"); @` line.
 
 **Concurrency + budget:** a tiny limiter (≤ `options.concurrency` in flight) with a monotonic
 deadline checked between files, before each parse, and every 1,000 AST nodes inside the walk
@@ -266,13 +280,16 @@ results). The hard bound for a single uninterruptible parse is the worker termin
 - `scannerNeverExecutesScannedCode` (R11, TM-09)
 - `evidenceTruncatedAndBase64Redacted` (R9, TM-06)
 - `evalLiteralContentsNeverInEvidence` (R9, TM-06)
+- `textFallbackLiteralContentsNeverInEvidence` (R9: unparseable `eval("rosebud7"); @`)
+- `fileCountCapScansCollectedCandidates` (R3: `maxFilesPerExtension: 1`)
 - `deterministicAcrossRuns` (R12)
 - High-risk mutants to kill (plus: sanitizer dropping the prefix check for short keys, and the
   deadline check moved outside the AST walk): containment check using `includes(root)` instead of prefix +
   separator; `>=` vs `>` on `maxFileBytes`; dropping the `visited` set in the AST walker (infinite
   recursion on cyclic AST nodes); `evidence` truncation at 120 vs 121; variation-selector run
   threshold `>= 4` vs `>= 3`; ZWJ exemption disabled (flags family emoji); AST evidence keeping
-  literal text instead of `…` (R9).
+  literal text instead of `…` (R9); text-fallback evidence keeping literal text instead of `…`
+  (R9); returning after the count cap without scanning collected candidates (R3).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

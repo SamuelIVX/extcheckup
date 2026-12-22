@@ -50,8 +50,10 @@ with the static findings from 04.
 4. WHEN the blocklist request fails, times out, returns a non-2xx status, returns non-JSON, or
    fails the shape check, THE SYSTEM SHALL record a `warn` diagnostic and SHALL emit
    `THREAT_INTEL_UNKNOWN` (info) for each extension — and SHALL NOT emit `clean`.
-5. WHEN a fresh cache entry exists (within its TTL), THE SYSTEM SHALL use it and SHALL NOT make
-   a network request for that data.
+5. WHEN a fresh cache entry exists (within its TTL) **and its recorded source URL equals the
+   configured endpoint** (`blocklistUrl` for the blocklist), THE SYSTEM SHALL use it and SHALL
+   NOT make a network request for that data; a URL mismatch SHALL be treated as a cache miss
+   and refetched.
 6. WHEN transmitting to any feed, THE SYSTEM SHALL send only extension identity
    (`publisher.name` and, where supported, `version`); it SHALL never send file contents, paths,
    or evidence.
@@ -72,9 +74,11 @@ with the static findings from 04.
 11. WHEN writing the cache, THE SYSTEM SHALL write atomically (temp file + rename) under the
     provided `cacheDir` with a `cacheVersion` and an HMAC-SHA256 over the canonical JSON payload
     keyed by a per-install secret in `SecretStorage` (created on first use); on read it SHALL
-    validate version, schema, and HMAC, and treat an invalid or unsigned cache as empty. It
-    SHALL set `EnrichResult.cachePath` to the cache file path **only when this run wrote the
-    file** (absent when a fresh cache was used, intel was disabled, or the write failed).
+    validate version, schema, and HMAC, and treat an invalid or unsigned cache as empty. The
+    blocklist payload SHALL record the `url` it was fetched from and be reused only when that
+    URL matches the configured `blocklistUrl` (R5). It SHALL set `EnrichResult.cachePath` to the
+    cache file path **only when this run wrote the file** (absent when a fresh cache was used,
+    intel was disabled, or the write failed).
 12. WHEN an expired cache entry said an extension was **not listed** (`clean`) and the refresh
     fails, THE SYSTEM SHALL report `unknown` (never `clean`); WHEN the expired entry said
     `malicious`, THE SYSTEM SHALL keep `malicious` and record a `warn` diagnostic that the
@@ -82,12 +86,19 @@ with the static findings from 04.
 13. WHEN any request is attempted (successful or not), THE SYSTEM SHALL append a `NetworkRequest`
     (`url`, `purpose`, `ok`, `status?`) to `EnrichResult.requests`; with `threatIntelEnabled`
     false it SHALL be empty.
+14. WHEN enrichment makes progress (after each attempted request and each settled extension
+    verdict), THE SYSTEM SHALL report a partial snapshot (`EnrichPartial`: findings by
+    `extensionKey`, `settledExtensionKeys`, `requests`, `diagnostics`) through
+    `EnrichOptions.onPartial`, so the runner in 08 can retain completed results if the worker
+    is terminated.
 
 ## Failure Modes & Edge Cases
 1. WHEN offline, THE SYSTEM SHALL emit `THREAT_INTEL_UNKNOWN` (when enabled) and continue the
    local scan.
 2. WHEN the blocklist returns an empty `malicious` array, THE SYSTEM SHALL treat every
-   extension as `clean` (not listed) and emit no finding.
+   extension as `clean` (not listed) **for that feed** and emit no blocklist finding; this
+   blocklist verdict is then merged with any other feeds per Failure 8 (another feed's
+   `malicious` still wins; a failed feed still yields `unknown`).
 3. WHEN the blocklist returns an HTML error page (HTTP 200), THE SYSTEM SHALL reject it as
    non-JSON and fail closed (R4).
 4. WHEN a feed returns HTTP 429, THE SYSTEM SHALL record a `warn` diagnostic, emit `unknown`,
@@ -104,8 +115,9 @@ with the static findings from 04.
    merged verdict is `unknown` (a failed lookup never downgrades to `clean`); `clean` only when
    every queried feed succeeded and none listed the extension.
 9. WHEN `options.signal` aborts (the enrichment deadline), THE SYSTEM SHALL abort in-flight
-   requests, treat every unfinished feed as failed (`unknown`), and return promptly with the
-   results and diagnostics gathered so far.
+   requests, keep every already-settled verdict, finding, diagnostic, and request record, treat
+   only extensions without a settled verdict as failed (`unknown`), and return promptly with
+   those partial results.
 
 ## Acceptance Criteria
 - With intel disabled (even with `metadataEnabled: true`), a spy on `fetch`/`https.request`
@@ -148,9 +160,16 @@ export interface EnrichOptions {
   readonly metadataEnabled: boolean;    // effective only when threatIntelEnabled is true
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;        // enrichment deadline (06 R8, 08); aborts in-flight requests
+  readonly onPartial?: (partial: EnrichPartial) => void; // progress snapshots for 06/08 retention
   readonly cacheDir: string;
   readonly blocklistUrl: string;
   readonly cacheKey: Buffer;            // per-install HMAC key from SecretStorage
+}
+export interface EnrichPartial {
+  readonly findingsByExtension: ReadonlyMap<string, readonly Finding[]>; // by extensionKey
+  readonly settledExtensionKeys: readonly string[]; // extensionKeys with a final verdict
+  readonly requests: readonly NetworkRequest[];     // every attempt so far
+  readonly diagnostics: readonly ScanDiagnostic[];
 }
 export interface EnrichResult {
   readonly matches: readonly ThreatMatch[];
@@ -187,9 +206,10 @@ export function enrichExtensions(
   changes, metadata findings simply disappear — the scan still succeeds.
 - **Socket.dev** (experimental extension scanning) is noted as a future adapter; not implemented.
 
-**Cache (`cache.ts`).** `{ cacheVersion: 1, payload: { blocklist: { fetchedAt, ids: string[] },
-metadata: { [extensionKey]: { fetchedAt, value: MarketplaceMetadata } } }, hmac }` where `hmac`
-is HMAC-SHA256 over the canonical JSON of `payload` with `cacheKey`. TTL: blocklist 24 h,
+**Cache (`cache.ts`).** `{ cacheVersion: 1, payload: { blocklist: { fetchedAt, url, ids:
+string[] }, metadata: { [extensionKey]: { fetchedAt, value: MarketplaceMetadata } } }, hmac }`
+where `hmac` is HMAC-SHA256 over the canonical JSON of `payload` with `cacheKey`; the blocklist
+entry is reused only when `url` equals the configured `blocklistUrl`. TTL: blocklist 24 h,
 metadata 7 d (from each metadata entry's own `fetchedAt`, not `lastUpdated`). Read → validate
 version + schema + HMAC → use; write atomically under `cacheDir`. Never stores source or
 evidence. Threat-model note: the HMAC stops a malicious extension from editing the cache to hide
@@ -198,8 +218,10 @@ is outside this control's scope.
 
 **Findings owned here:** `KNOWN_MALICIOUS` (critical), `THREAT_INTEL_UNKNOWN` (info),
 `STALE_EXTENSION` (low), `PUBLISHER_UNVERIFIED` (medium), `LOW_INSTALL_COUNT` (low). The map is
-keyed by `extensionKey` (identity): the same extension installed in two forks gets the same
-verdict and metadata findings on both installations (06 applies them per installation).
+keyed by `extensionKey` (identity, 01's unambiguous `JSON.stringify([publisher, name,
+version])` encoding — distinct identities can never collide): the same extension installed in
+two forks gets the same verdict and metadata findings on both installations (06 applies them
+per installation).
 
 **Wording constraint (honest note):** a `clean` verdict from a blocklist means *"not present on
 this blocklist"* and MUST be rendered that way — never as "safe". This is enforced in 07's copy.
@@ -234,12 +256,17 @@ this blocklist"* and MUST be rendered that way — never as "safe". This is enfo
 - `feedsMergeMaliciousWinsAndFailedFeedYieldsUnknown` (Failure 8)
 - `cachePathReportedOnlyWhenWritten` (R11)
 - `mixedCaseIdMatchesLowercased` (Failure 5)
+- `emptyBlocklistMergesWithOtherFeeds` (Failure 2, Failure 8)
+- `cacheBoundToSourceUrl` (R5, R11)
+- `enrichmentProgressStreamsPartialResults` (R14)
+- `identityKeysAreUnambiguous` (collision cases: `a.b`/`c` vs `a`/`b.c`; `thing@1`@v2 vs `thing`@v1@2)
 - High-risk mutants to kill: failure branch returning `clean` instead of `unknown` (R4); stale
   `clean` fallback returning `clean` (R12); HMAC verification skipped (R11); metadata fetched
   when the master switch is off (R1);
   cache TTL comparison `<` vs `<=` (R5); metadata threshold `< 1000` vs `<= 1000`; retry loop
   allowing 2 retries; dropping the `https:` check; feed merge letting `clean` outrank a failed
-  feed's `unknown` (Failure 8).
+  feed's `unknown` (Failure 8); reusing a cached blocklist after `blocklistUrl` changed (R5);
+  dropping settled verdicts, findings, or request records on abort (Failure 9).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

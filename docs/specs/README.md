@@ -64,8 +64,9 @@ composes their outputs. 08 is cross-cutting and final.
 - All 8 specs implemented with their named tests green, `tsc --noEmit`, lint, and build passing.
 - `extCheckup.scan` inventories every detected fork on the machine, produces a report, and the
   fixture corpus (below) matches its expected findings exactly.
-- A synthetic corpus entry shaped like GlassWorm (invisible Unicode + `eval` + base64 blob) is
-  flagged `critical`; a clean theme-shaped entry is not flagged above `info`.
+- A synthetic corpus entry shaped like GlassWorm (invisible Unicode + `eval` + a base64 blob +
+  a `crypto.createDecipheriv` call reported as `CRYPTO_DECRYPT` — 40+18+12+20 = 90 → `critical`)
+  is flagged `critical`; a clean theme-shaped entry is not flagged above `info`.
 - A default-config report shows `activity.networkRequests: []` — the "What ExtCheckup did" section
   proves no network was touched.
 - The webview renders a malicious `displayName`/`description` containing `<script>` as inert
@@ -85,18 +86,18 @@ owner.
 
 | Shared Contract / Type / File | Canonical Owner | Consumer Specs | Contract Stability |
 |---|---|---|---|
-| `src/types.ts` — `ExtensionId`, `EditorFork`, `ExtensionManifest`, `InstalledExtension`, `Finding` (incl. `reference?`), `FindingCode`, `Severity`, `DependencyGraph`, `ThreatMatch`, `MarketplaceMetadata`, `ExtensionRisk`, `RiskReason`, `ScanReport`, `ScanDiagnostic` | `01-project-scaffold.md` | `02`–`08` | **Frozen after 02**; additive changes only (new optional fields / new `FindingCode` members), never rename/remove |
+| `src/types.ts` — `ExtensionId`, `EditorFork`, `ExtensionManifest`, `InstalledExtension` (incl. `rootPath`), `ScannedRoot`, `Finding` (incl. `reference?`), `FindingCode`, `Severity`, `DependencyGraph`, `ThreatMatch`, `MarketplaceMetadata`, `ExtensionRisk`, `RiskReason`, `ScanReport` (incl. `roots: ScannedRoot[]`), `ScanDiagnostic` | `01-project-scaffold.md` | `02`–`08` | **Frozen after 02**; additive changes only (new optional fields / new `FindingCode` members), never rename/remove |
 | `src/config.ts` — `ExtCheckupConfig`, `DEFAULT_CONFIG`, `readConfig()` | `01-project-scaffold.md` | `06`, `07`, `08` | Additive |
 | `package.json` `contributes` (commands + configuration keys, all `scope: "machine"`) | `01-project-scaffold.md` | `06`, `07`, `08` | 01 creates; later specs add only the command/config keys they own, documented in their spec — `scope: "machine"` is required for every `extCheckup.*` key |
 | `src/commands.ts` — `scanHandler` stub | `01-project-scaffold.md` | body implemented by `06`; moved onto `runScanInWorker` by `08` | Signature frozen in 01 |
 | `src/commands.ts` — `showReportHandler`, `exportReportHandler` stubs | `01-project-scaffold.md` | bodies implemented by `07` | Signatures frozen in 01 |
 | `discoverExtensions()` — `src/inventory/index.ts` | `02-extension-inventory.md` | `06`, `08` | Stable |
 | `analyzeManifest()`, `buildDependencyGraph()` → `GraphBuildResult`, `analyzeGraph()` → `GraphAnalysisResult` — `src/analysis/manifest.ts`, `src/analysis/graph.ts` | `03-manifest-and-graph-analysis.md` | `06`, `08` | Stable |
-| `scanExtension()`, `ScanOptions` (incl. `onPartial`), `ScanStats` (incl. `filesSkipped`), `ScanResult` — `src/analysis/scanner.ts` | `04-static-code-scan.md` | `06`, `08` | Stable |
-| `ThreatIntelAdapter`, `MarketplaceMetadataAdapter`, `EnrichResult` (incl. `cachePath?`), `enrichExtensions()` — `src/threat/` | `05-threat-intel-and-metadata.md` | `06`, `08` | Stable |
-| `scoreExtension()`, `runScan()`, `finalizeScan()` — `src/scoring/`, `src/scan.ts` | `06-risk-scoring.md` | `07`, `08` | Stable |
+| `scanExtension()`, `ScanOptions` (incl. `onPartial`), `ScanStats` (incl. `filesRead`, `bytesRead`, `filesSkipped`, `filesSkippedLowerBound`), `ScanResult` — `src/analysis/scanner.ts` | `04-static-code-scan.md` | `06`, `08` | Stable |
+| `ThreatIntelAdapter`, `MarketplaceMetadataAdapter`, `EnrichOptions` (incl. `signal`, `onPartial`), `EnrichPartial`, `EnrichResult` (incl. `cachePath?`), `enrichExtensions()` — `src/threat/` | `05-threat-intel-and-metadata.md` | `06`, `08` | Stable |
+| `scoreExtension()`, `runScan()`, `RunScanOptions` (incl. `threatIntel.cacheKey`), `finalizeScan()` — `src/scoring/`, `src/scan.ts` | `06-risk-scoring.md` | `07`, `08` | Stable |
 | `renderReportHtml()`, `renderReportMarkdown()`, `renderReportJson()` — `src/report/` | `07-report-and-ui.md` | `07` command wiring, `08` release checks | Stable |
-| `runScanInWorker()` — `src/scanRunner.ts` | `08-hardening-and-release.md` | `src/commands.ts` (08) | Stable |
+| `runScanInWorker()`, `SerializedScanOptions` (incl. `threatIntel.cacheKeyBase64` and test-only `fixture` tables), `WorkerResponse` (incl. `enrichPartial`) — `src/scanRunner.ts` | `08-hardening-and-release.md` | `src/commands.ts` (08) | Stable |
 
 **Ownership rule for `package.json`:** 01 creates the file with the full command + config
 surface. If a later spec needs a new setting, it adds the key and records it in this table —
@@ -133,6 +134,7 @@ numeric one. It is defined once here so every phase tests against the same seman
       adapters: [new FixtureFeedAdapter(verdictTable)],
       metadataAdapter: new FixtureMetadataAdapter(metadataTable), // or null
       cacheDir: perTestTempCacheDir, // never under fixtures/
+      cacheKey: Buffer.alloc(32, 1),  // fixed test key; never a real install secret
     },
     toolVersion: 'test',
     now: () => new Date(0),
@@ -145,6 +147,8 @@ numeric one. It is defined once here so every phase tests against the same seman
   - **Score:** exact equality for fixtures that declare `expectedScore`; otherwise the
     `ExtensionRisk.severity` bucket must match.
   - **Threat intel:** the fixture adapter returns a fixed verdict table; no network is used.
+    The worker-path run passes the same tables as plain serializable fixtures in
+    `SerializedScanOptions.threatIntel.fixture` (08), so the runner path is oracle-equivalent.
 - **Execution bounds:** 10 s per fixture, deterministic (no clock/random/order dependence), no
   filesystem writes under `fixtures/` (cache writes, when intel is enabled, go to the per-test
   temp `cacheDir`), no network. Tests run the corpus in a stable sorted order.

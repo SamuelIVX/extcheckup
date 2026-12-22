@@ -44,9 +44,9 @@ VSIX with a repeatable release checklist.
 2. WHEN the `extCheckup.scan` command runs, THE SYSTEM SHALL execute the scan through
    `runScanInWorker`: a prepare task worker runs discovery and manifest/graph analysis; a
    dedicated enrich task worker runs threat-intel/metadata enrichment concurrently with the
-   static scans and under its own deadline (a timeout, crash, or error degrades to
-   `THREAT_INTEL_UNKNOWN` for every discovered extension when intel was enabled and keeps the
-   prepared local results); a pool of at most `config.concurrency` task workers runs
+   static scans and under its own deadline (a timeout, crash, or error keeps the prepared local
+   results and the last streamed partial enrichment, marks only extensions without a settled
+   verdict `THREAT_INTEL_UNKNOWN` when intel was enabled); a pool of at most `config.concurrency` task workers runs
    `scanExtension` per extension; `{ done, total }` progress is forwarded to a
    `vscode.window.withProgress` notification; and the extension host stays responsive.
 3. WHEN the user cancels the progress notification, THE SYSTEM SHALL terminate every scan
@@ -135,13 +135,16 @@ VSIX with a repeatable release checklist.
 
 ## Failure Modes & Edge Cases
 1. WHEN a scan task worker crashes or exits non-zero while scanning an extension, THE SYSTEM
-   SHALL record an `error` diagnostic naming the extension, keep the findings streamed so far
-   for it, spawn a replacement worker, and continue with the remaining extensions; WHEN the
-   prepare worker crashes or exits non-zero, THE SYSTEM SHALL show an error notification with a
-   "Show Logs" action and leave the last stored report untouched; WHEN the enrich task worker
-   crashes or exits non-zero, THE SYSTEM SHALL record an `error` diagnostic, keep the prepared
-   local results and static scans, emit `THREAT_INTEL_UNKNOWN` for every discovered extension
-   when intel was enabled (06 Failure 5), and continue.
+   SHALL record an `error` diagnostic naming the extension, keep the findings, diagnostics, and
+   stats from the extension's last `partial` snapshot with `stats.timedOut` left as recorded
+   (never forced to `true`), spawn a replacement worker, and continue with the remaining
+   extensions; WHEN the prepare worker crashes or exits non-zero, THE SYSTEM SHALL show an
+   error notification with a "Show Logs" action and leave the last stored report untouched;
+   WHEN the enrich task worker crashes or exits non-zero, THE SYSTEM SHALL record an `error`
+   diagnostic, keep the prepared local results and static scans, keep the last streamed
+   `EnrichPartial` (settled verdicts, findings, request records, diagnostics), emit
+   `THREAT_INTEL_UNKNOWN` only for extensions without a settled verdict when intel was enabled
+   (06 Failure 5), and continue.
 2. WHEN an extension scan exceeds the per-extension hard timeout (`config.timeoutMs` + 2 s
    grace), THE SYSTEM SHALL terminate that worker, construct the extension's partial
    `ScanResult` from the last `partial` snapshot — findings, accumulated diagnostics, and stats
@@ -150,8 +153,10 @@ VSIX with a repeatable release checklist.
    replacement worker, and continue; WHEN the prepare task (discovery/manifest/graph) exceeds
    `config.timeoutMs` + 2 s, THE SYSTEM SHALL terminate it and report a timeout error; WHEN the
    enrich task exceeds its deadline (`2 * config.timeoutMs` + 2 s), THE SYSTEM SHALL terminate
-   it, record a `warn` diagnostic, keep the prepared local results and static scans, and emit
-   `THREAT_INTEL_UNKNOWN` for every discovered extension when intel was enabled.
+   it, record a `warn` diagnostic, keep the prepared local results and static scans, and keep
+   the last streamed `EnrichPartial`: settled verdicts, findings, diagnostics, and request
+   records survive, and `THREAT_INTEL_UNKNOWN` is emitted only for extensions without a settled
+   verdict when intel was enabled.
 3. WHEN `globalStorageUri` is missing or unwritable, THE SYSTEM SHALL create it; if creation
    fails, it SHALL warn and skip caching, and the scan SHALL still return a report.
 4. WHEN the disk is full during export, THE SYSTEM SHALL fail the export with an error
@@ -181,9 +186,12 @@ VSIX with a repeatable release checklist.
   report; cancelling terminates every worker; a hung extension scan is killed at the hard
   timeout while completed extensions and the hung extension's streamed partial findings and
   diagnostics survive, with `stats.timedOut: true` (R2, R3, Failure 2).
-- A hung enrich feed is terminated at its deadline while the prepared local results and
-  completed static scans survive, with `THREAT_INTEL_UNKNOWN` on every extension when intel was
-  enabled (R2, Failure 2).
+- A hung enrich feed is terminated at its deadline while the prepared local results, completed
+  static scans, settled enrichment verdicts/findings, and request records survive, with
+  `THREAT_INTEL_UNKNOWN` only on extensions without a settled verdict when intel was enabled
+  (R2, Failure 2).
+- A worker crash before the deadline keeps the last snapshot with `timedOut` unchanged and
+  records an `error` diagnostic (Failure 1).
 - Oversize-file and symlink-loop fixtures complete within bounds with diagnostics (R4,
   Failure 5–6).
 - The empty-catch test and self-audit test pass (R5, R17).
@@ -212,6 +220,7 @@ type WorkerTask =
 type WorkerResponse =
   | { type: 'prepared'; prepared: PreparedScan }
   | { type: 'enriched'; enrich: EnrichResult }
+  | { type: 'enrichPartial'; partial: EnrichPartial }
   | { type: 'partial'; installationKey: string; findings: readonly Finding[];
       diagnostics: readonly ScanDiagnostic[]; stats: ScanStats }
   | { type: 'scanned'; installationKey: string; result: ScanResult }
@@ -228,12 +237,18 @@ export function runScanInWorker(opts: RunScanInWorkerOptions): Promise<ScanRepor
 `SerializedScanOptions` is `RunScanOptions` minus functions (`now` is sent as an ISO string, the
 worker builds `now = () => new Date(iso)`; progress arrives via worker messages, not a
 callback), plus adapter names (workers construct the blocklist/metadata adapters themselves;
-the cache HMAC key from `SecretStorage` is passed only when threat intel is enabled; no keyed
-feed secret is passed unless configured). `PreparedScan` carries the extensions, roots,
+the cache HMAC key from `SecretStorage` is serialized as base64 `cacheKeyBase64` and passed
+only when threat intel is enabled; no keyed feed secret is passed unless configured). For
+tests, `SerializedScanOptions.threatIntel.fixture` MAY carry plain serializable fixture data —
+`{ verdicts: Record<string, 'malicious' | 'suspicious' | 'clean' | 'unknown'>; metadata:
+Record<string, MarketplaceMetadata> }` — from which the worker constructs `FixtureFeedAdapter`
+/ `FixtureMetadataAdapter`; the production handler never sets it, and the worker-path oracle
+test uses it with no network access. `PreparedScan` carries the extensions, roots,
 manifest/graph findings, effective request flags, and diagnostics from discovery and
-manifest/graph analysis. The `enrich` task returns the `EnrichResult`; on failure, timeout, or
-crash the runner synthesizes an empty one plus the `THREAT_INTEL_UNKNOWN` findings. Workers
-import only core modules — hence R1.
+manifest/graph analysis. The `enrich` task streams `EnrichPartial` snapshots (`enrichPartial`
+messages) and returns the final `EnrichResult`; on failure, timeout, or crash the runner keeps
+the last partial snapshot and synthesizes `THREAT_INTEL_UNKNOWN` findings only for extensions
+without a settled verdict. Workers import only core modules — hence R1.
 
 **Isolation model.** `runScanInWorker` keeps the extension host responsive and isolates every
 attacker-influenced phase without losing completed work: (1) one task worker runs `prepare`
@@ -241,16 +256,19 @@ attacker-influenced phase without losing completed work: (1) one task worker run
 a prepare crash or timeout is fatal to the scan (Failure 1–2); (2) on `prepared`, the runner
 starts one `enrich` task worker in parallel with the static scans under a hard deadline of
 `2 * config.timeoutMs + 2_000` ms — if it crashes, errors, or exceeds the deadline, the worker
-is terminated and the runner continues with an empty `EnrichResult` plus
-`THREAT_INTEL_UNKNOWN` findings for every discovered extension when intel was enabled, so a
-hung feed can never lose the local report; (3) the runner dispatches one `scan` task per
+is terminated and the runner continues with the last streamed `EnrichPartial` (settled
+verdicts, findings, diagnostics, request records), emitting `THREAT_INTEL_UNKNOWN` only for
+extensions without a settled verdict when intel was enabled and recording a `warn` (deadline)
+or `error` (crash) diagnostic, so a hung feed can never lose the local report or completed
+verdicts; (3) the runner dispatches one `scan` task per
 extension to a pool of at most `config.concurrency` task workers, and each task's `onPartial`
 callback is forwarded as a `partial` message (findings, diagnostics, stats) after every file;
 (4) the runner arms a per-task timer at `config.timeoutMs + 2_000` ms — when it fires, it
 terminates that worker, keeps the extension's last `partial` snapshot with `stats.timedOut`
 forced to `true` (including when no snapshot arrived), adds a `warn` diagnostic, spawns a
 replacement worker, and continues with the remaining extensions; (5) a worker crash during a
-`scan` task is handled the same way with an `error` diagnostic; (6) on cancel, every worker is
+`scan` task keeps the last `partial` snapshot as-is (its `stats.timedOut` is not forced; only
+the timeout path forces `true`) and adds an `error` diagnostic; (6) on cancel, every worker is
 terminated and the promise rejects with `AbortError`; (7) the collected phase results are handed
 to the pure `finalizeScan` (06) to build the `ScanReport`. The in-process `runScan` remains the
 entry point for tests and `self-scan.ts`.
@@ -333,7 +351,10 @@ gates except the 10 s oracle bound.
 - `partialSnapshotKeepsDiagnostics` (R2, Failure 2)
 - `hardKillMarksTimedOutEvenWithoutSnapshot` (Failure 2)
 - `enrichmentTimeoutKeepsLocalReportAndUnknownVerdicts` (R2, Failure 2)
-- `enrichWorkerCrashDegradesToUnknown` (Failure 1)
+- `enrichmentTimeoutKeepsCompletedVerdictsAndRequests` (R2, Failure 2)
+- `enrichWorkerCrashKeepsCompletedVerdicts` (Failure 1)
+- `workerCrashDoesNotMarkTimedOut` (Failure 1)
+- `workerPathOracleUsesFixtureTablesWithoutNetwork` (Constraints)
 - `workerCrashContinuesRemainingExtensions` (Failure 1)
 - `oversizeFileSkippedWithoutReading` (R4, Failure 6)
 - `symlinkLoopTerminates` (Failure 5)
@@ -357,14 +378,17 @@ gates except the 10 s oracle bound.
   before checking its size (R4); logging evidence text (R9); write-path built from an extension
   id (R7); publish workflow silently succeeding without a token (R14); hard-kill result keeping
   `timedOut: false` from the last snapshot or dropping its streamed diagnostics (Failure 2);
-  enrichment sharing the prepare deadline so a slow feed discards local results (R2).
+  enrichment sharing the prepare deadline so a slow feed discards local results (R2); forcing
+  `timedOut: true` on a worker crash (Failure 1); discarding settled enrichment verdicts or
+  request records on deadline/crash (Failure 2).
 
 ## Constraints
 - Dependencies: all of `01`–`07`. This is the final gate.
 - Backward compatibility: additive only — `signal` on `RunScanOptions` (declared in 06), a new
   `extCheckup.showLogs` command in `package.json`.
-- Oracle Contract: the corpus runs through the worker runner in at least one test; oracle
-  semantics (exact finding sets, 10 s bound, no network) are unchanged.
+- Oracle Contract: the corpus runs through the worker runner in at least one test using the
+  serializable fixture tables (`fixture` in `SerializedScanOptions`); oracle semantics (exact
+  finding sets, 10 s bound, no network) are unchanged.
 - Security: this spec hardens THREAT-MODEL TM-07 (resource exhaustion / bounded work), TM-10
   (symlink/path containment), TM-05 (no exfiltration / offline default), and TM-06 (evidence
   and log leakage); the tool's own supply-chain controls are THREAT-MODEL §4 "Trust in
