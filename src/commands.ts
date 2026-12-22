@@ -1,19 +1,23 @@
 /**
  * Command handlers for ExtCheckup.
  *
- * Phase 06 wires `scanHandler` to `runScan`; phase 07 implements
- * `showReportHandler` and `exportReportHandler`; phase 08 moves `scanHandler`
- * onto the isolated worker runner.
+ * Phase 06 wires `scanHandler`; phase 07 implements `showReportHandler` and
+ * `exportReportHandler`; phase 08 moves `scanHandler` onto the worker runner.
  */
 
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { readConfig } from './config';
+import { renderReportJson, renderReportMarkdown } from './report';
 import { runScan } from './scan';
 import type { ThreatIntelAdapter } from './threat';
 import { createIsMaliciousAdapter } from './threat/ismalicious';
 import type { ScanDiagnostic, ScanReport } from './types';
 import { TOOL_VERSION } from './version';
+import { showReportPanel } from './webview/panel';
 
 export const LAST_REPORT_KEY = 'extCheckup.lastReport';
 export const CACHE_KEY_SECRET = 'extCheckup.cacheKey';
@@ -71,13 +75,119 @@ function getOrCreateCacheKey(context: vscode.ExtensionContext): Promise<Buffer> 
   return promise;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Runtime validator for a stored `ScanReport`, checking nested `activity`,
+ * `summary`, `roots`, `extensions`, and `diagnostics` fields.
+ */
+export function isValidStoredReport(value: unknown): value is ScanReport {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.generatedAt !== 'string' ||
+    typeof value.toolVersion !== 'string' ||
+    typeof value.discovered !== 'number' ||
+    !Array.isArray(value.roots) ||
+    !Array.isArray(value.extensions) ||
+    !isRecord(value.summary) ||
+    !isRecord(value.activity) ||
+    !Array.isArray(value.diagnostics)
+  ) {
+    return false;
+  }
+
+  const s = value.summary;
+  if (
+    typeof s.total !== 'number' ||
+    typeof s.critical !== 'number' ||
+    typeof s.high !== 'number' ||
+    typeof s.medium !== 'number' ||
+    typeof s.low !== 'number' ||
+    typeof s.info !== 'number'
+  ) {
+    return false;
+  }
+
+  const a = value.activity;
+  if (
+    typeof a.filesRead !== 'number' ||
+    typeof a.filesSkipped !== 'number' ||
+    typeof a.filesSkippedLowerBound !== 'boolean' ||
+    typeof a.bytesRead !== 'number' ||
+    !Array.isArray(a.networkRequests) ||
+    !Array.isArray(a.filesWritten) ||
+    typeof a.threatIntelRequested !== 'boolean' ||
+    typeof a.metadataRequested !== 'boolean'
+  ) {
+    return false;
+  }
+
+  for (const root of value.roots) {
+    if (
+      !isRecord(root) ||
+      typeof root.path !== 'string' ||
+      typeof root.fork !== 'string' ||
+      typeof root.exists !== 'boolean' ||
+      typeof root.extensionCount !== 'number'
+    ) {
+      return false;
+    }
+  }
+
+  for (const risk of value.extensions) {
+    if (
+      !isRecord(risk) ||
+      !isRecord(risk.extension) ||
+      !isRecord(risk.extension.id) ||
+      typeof risk.score !== 'number' ||
+      typeof risk.severity !== 'string' ||
+      !Array.isArray(risk.findings) ||
+      !Array.isArray(risk.reasons)
+    ) {
+      return false;
+    }
+  }
+
+  for (const diag of value.diagnostics) {
+    if (!isRecord(diag) || typeof diag.level !== 'string' || typeof diag.message !== 'string') {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function formatExportTimestamp(date: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
+}
+
+/**
+ * Atomically write UTF-8 report contents to `targetDir` via temp file + rename.
+ * Leaves no partial file behind if writing fails.
+ */
+export function writeReportAtomic(targetDir: string, filename: string, contents: string): string {
+  mkdirSync(targetDir, { recursive: true });
+  const finalPath = join(targetDir, filename);
+  const tempPath = join(targetDir, `${filename}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeFileSync(tempPath, contents, 'utf8');
+    renameSync(tempPath, finalPath);
+    return finalPath;
+  } catch (err) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort cleanup of temp file.
+    }
+    throw err;
+  }
+}
+
 /**
  * Handler for `extCheckup.scan`.
- *
- * Reads machine-scoped settings, resolves optional threat-intel adapters and
- * cache HMAC key only when `threatIntelEnabled` is true (degrading to local
- * scan if secret access fails), runs `runScan`, saves the report with config
- * diagnostics in `workspaceState`, and invokes `showReportHandler`.
  */
 export async function scanHandler(context: vscode.ExtensionContext): Promise<void> {
   const { config, diagnostics: configDiagnostics } = readConfig(readWorkspaceRawConfig());
@@ -132,19 +242,79 @@ export async function scanHandler(context: vscode.ExtensionContext): Promise<voi
 }
 
 /**
- * Placeholder handler for `extCheckup.showReport` (implemented in phase 07).
+ * Handler for `extCheckup.showReport`.
+ *
+ * Shows an info/warning message when no valid stored report exists; otherwise
+ * opens or refreshes the single report webview panel.
  */
-export async function showReportHandler(_context: vscode.ExtensionContext): Promise<void> {
-  await vscode.window.showInformationMessage(
-    'ExtCheckup: extCheckup.showReport is not implemented yet.',
-  );
+export async function showReportHandler(context: vscode.ExtensionContext): Promise<void> {
+  const stored: unknown = context.workspaceState.get(LAST_REPORT_KEY);
+  if (stored === undefined || stored === null) {
+    await vscode.window.showInformationMessage(
+      'ExtCheckup: No scan report available yet. Run "ExtCheckup: Scan Installed Extensions" first.',
+    );
+    return;
+  }
+  if (!isValidStoredReport(stored)) {
+    await vscode.window.showWarningMessage(
+      'ExtCheckup: Stored scan report is invalid. Run "ExtCheckup: Scan Installed Extensions" to regenerate it.',
+    );
+    return;
+  }
+  showReportPanel(context, stored, async () => {
+    await exportReportHandler(context);
+  });
 }
 
 /**
- * Placeholder handler for `extCheckup.exportReport` (implemented in phase 07).
+ * Handler for `extCheckup.exportReport`.
+ *
+ * Prompts for Markdown or JSON, resolves `config.exportDirectory || os.homedir()`,
+ * writes atomically, and offers an "Open" notification action.
  */
-export async function exportReportHandler(_context: vscode.ExtensionContext): Promise<void> {
-  await vscode.window.showInformationMessage(
-    'ExtCheckup: extCheckup.exportReport is not implemented yet.',
+export async function exportReportHandler(context: vscode.ExtensionContext): Promise<void> {
+  const stored: unknown = context.workspaceState.get(LAST_REPORT_KEY);
+  if (stored === undefined || stored === null) {
+    await vscode.window.showInformationMessage(
+      'ExtCheckup: No scan report available to export. Run "ExtCheckup: Scan Installed Extensions" first.',
+    );
+    return;
+  }
+  if (!isValidStoredReport(stored)) {
+    await vscode.window.showWarningMessage(
+      'ExtCheckup: Stored scan report is invalid and cannot be exported.',
+    );
+    return;
+  }
+
+  const format = await vscode.window.showQuickPick(['Markdown', 'JSON'], {
+    placeHolder: 'Choose export format for ExtCheckup report',
+  });
+  if (format !== 'Markdown' && format !== 'JSON') {
+    return;
+  }
+
+  const { config } = readConfig(readWorkspaceRawConfig());
+  const targetDir = config.exportDirectory.trim().length > 0 ? config.exportDirectory : homedir();
+  const ext = format === 'Markdown' ? 'md' : 'json';
+  const suffix = randomBytes(4).toString('hex');
+  const filename = `extcheckup-report-${formatExportTimestamp(new Date())}-${suffix}.${ext}`;
+  const contents = format === 'Markdown' ? renderReportMarkdown(stored) : renderReportJson(stored);
+
+  let writtenPath: string;
+  try {
+    writtenPath = writeReportAtomic(targetDir, filename, contents);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await vscode.window.showErrorMessage(`ExtCheckup: Failed to export report: ${message}`);
+    return;
+  }
+
+  const choice = await vscode.window.showInformationMessage(
+    `ExtCheckup: Report exported to ${writtenPath}`,
+    'Open',
   );
+  if (choice === 'Open') {
+    await vscode.window.showTextDocument(vscode.Uri.file(writtenPath));
+  }
 }
