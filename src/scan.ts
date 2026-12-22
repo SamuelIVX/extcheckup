@@ -1,0 +1,398 @@
+/**
+ * End-to-end scan orchestrator (`runScan`) and pure report assembler
+ * (`finalizeScan`) composing phases 02–06.
+ */
+
+import { analyzeGraph, buildDependencyGraph } from './analysis/graph';
+import { analyzeManifest } from './analysis/manifest';
+import { type ScanResult, scanExtension } from './analysis/scanner';
+import type { ExtCheckupConfig } from './config';
+import { discoverExtensions } from './inventory';
+import type { RootSpec } from './inventory/roots';
+import { SEVERITY_RANK, scoreExtension } from './scoring';
+import {
+  commitCache,
+  type EnrichPartial,
+  type EnrichResult,
+  enrichExtensions,
+  type MarketplaceMetadataAdapter,
+  type ThreatIntelAdapter,
+} from './threat';
+import { runWithConcurrency } from './threat/http';
+import {
+  type ExtensionRisk,
+  extensionKey,
+  type Finding,
+  type InstalledExtension,
+  type ScanDiagnostic,
+  type ScannedRoot,
+  type ScanReport,
+  type Severity,
+} from './types';
+
+export interface RunScanOptions {
+  readonly config: ExtCheckupConfig;
+  readonly homeDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly extraRoots?: readonly RootSpec[];
+  readonly threatIntel?: {
+    readonly adapters: readonly ThreatIntelAdapter[];
+    readonly metadataAdapter: MarketplaceMetadataAdapter | null;
+    readonly cacheDir: string;
+    readonly cacheKey: Buffer;
+  };
+  readonly now?: () => Date;
+  readonly toolVersion: string;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (done: number, total: number) => void;
+}
+
+export interface ScanPhaseOutput {
+  readonly config: ExtCheckupConfig;
+  readonly toolVersion: string;
+  readonly generatedAt: string;
+  readonly roots: readonly ScannedRoot[];
+  readonly extensions: readonly InstalledExtension[];
+  readonly manifestFindings: ReadonlyMap<string, readonly Finding[]>;
+  readonly graphFindings: ReadonlyMap<string, readonly Finding[]>;
+  readonly codeResults: ReadonlyMap<string, ScanResult>;
+  readonly intelFindings: ReadonlyMap<string, readonly Finding[]>;
+  readonly enrich: Pick<EnrichResult, 'requests' | 'diagnostics'>;
+  readonly cachePath?: string;
+  readonly threatIntelRequested: boolean;
+  readonly metadataRequested: boolean;
+  readonly diagnostics: readonly ScanDiagnostic[];
+}
+
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function formatGeneratedAt(nowFn: () => Date): string {
+  try {
+    const date = nowFn();
+    const time = date.getTime();
+    if (!Number.isFinite(time)) {
+      return new Date(0).toISOString();
+    }
+    return date.toISOString();
+  } catch {
+    return new Date(0).toISOString();
+  }
+}
+
+function unknownIntelFinding(ext: InstalledExtension): Finding {
+  return {
+    code: 'THREAT_INTEL_UNKNOWN',
+    severity: 'info',
+    title: 'Threat intelligence verdict unavailable',
+    detail: `Could not verify ${ext.id.publisher}.${ext.id.name}@${ext.id.version} against threat-intelligence feeds.`,
+    source: 'threat-intel',
+  };
+}
+
+/**
+ * Pure report assembly: merges findings per installation, scores, filters by
+ * `severityThreshold`, sorts deterministically (`severity` desc → `extensionKey`
+ * asc → `installationKey` asc), summarizes, and collects diagnostics.
+ */
+export function finalizeScan(output: ScanPhaseOutput): ScanReport {
+  const diagnostics: ScanDiagnostic[] = [...output.diagnostics];
+  let filesRead = 0;
+  let filesSkipped = 0;
+  let filesSkippedLowerBound = false;
+  let bytesRead = 0;
+
+  const scored: ExtensionRisk[] = [];
+
+  for (const ext of output.extensions) {
+    const instKey = ext.installationKey;
+    const extKey = extensionKey(ext.id);
+
+    const merged: Finding[] = [];
+    const mf = output.manifestFindings.get(instKey);
+    if (mf) merged.push(...mf);
+    const gf = output.graphFindings.get(instKey);
+    if (gf) merged.push(...gf);
+
+    const codeResult = output.codeResults.get(instKey);
+    if (codeResult) {
+      merged.push(...codeResult.findings);
+      diagnostics.push(...codeResult.diagnostics);
+      filesRead += codeResult.stats.filesRead;
+      filesSkipped += codeResult.stats.filesSkipped;
+      bytesRead += codeResult.stats.bytesRead;
+      if (codeResult.stats.filesSkippedLowerBound) {
+        filesSkippedLowerBound = true;
+      }
+    }
+
+    const intel = output.intelFindings.get(extKey);
+    if (intel) merged.push(...intel);
+
+    scored.push(scoreExtension(ext, merged));
+  }
+
+  diagnostics.push(...output.enrich.diagnostics);
+
+  const minRank = SEVERITY_RANK[output.config.severityThreshold];
+  const filtered = scored.filter((risk) => SEVERITY_RANK[risk.severity] >= minRank);
+
+  filtered.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const keyCmp = compareStrings(extensionKey(a.extension.id), extensionKey(b.extension.id));
+    if (keyCmp !== 0) return keyCmp;
+    return compareStrings(a.extension.installationKey, b.extension.installationKey);
+  });
+
+  const summary: { total: number } & Record<Severity, number> = {
+    total: filtered.length,
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    info: 0,
+  };
+  for (const risk of filtered) {
+    summary[risk.severity]++;
+  }
+
+  return {
+    generatedAt: output.generatedAt,
+    toolVersion: output.toolVersion,
+    roots: output.roots,
+    discovered: output.extensions.length,
+    extensions: filtered,
+    summary,
+    activity: {
+      filesRead,
+      filesSkipped,
+      filesSkippedLowerBound,
+      bytesRead,
+      networkRequests: output.enrich.requests,
+      filesWritten: output.cachePath ? [output.cachePath] : [],
+      threatIntelRequested: output.threatIntelRequested,
+      metadataRequested: output.metadataRequested,
+    },
+    diagnostics,
+  };
+}
+
+function createEnrichDeadline(
+  timeoutMs: number,
+  parent?: AbortSignal,
+): {
+  readonly controller: AbortController;
+  readonly cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const deadlineMs = 2 * timeoutMs + 2_000;
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('Enrichment deadline exceeded', 'TimeoutError'));
+  }, deadlineMs);
+
+  const onParentAbort = (): void => {
+    controller.abort(parent?.reason);
+  };
+  if (parent) {
+    if (parent.aborted) {
+      controller.abort(parent.reason);
+    } else {
+      parent.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  return {
+    controller,
+    cleanup(): void {
+      clearTimeout(timer);
+      if (parent) {
+        parent.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
+/**
+ * Execute the full scan pipeline: discover → manifest → graph → static code
+ * scan → threat intel/metadata → `finalizeScan`.
+ */
+export async function runScan(options: RunScanOptions): Promise<ScanReport> {
+  const nowFn = options.now ?? (() => new Date());
+  const generatedAt = formatGeneratedAt(nowFn);
+  const { config } = options;
+  const diagnostics: ScanDiagnostic[] = [];
+
+  const extraRoots: readonly RootSpec[] = [
+    ...config.roots.map((p) => ({ path: p, fork: 'custom' as const })),
+    ...(options.extraRoots ?? []),
+  ];
+
+  const discovered = await discoverExtensions({
+    homeDir: options.homeDir,
+    env: options.env,
+    extraRoots,
+  });
+  diagnostics.push(...discovered.diagnostics);
+
+  const manifestFindings = new Map<string, readonly Finding[]>();
+  for (const ext of discovered.extensions) {
+    manifestFindings.set(ext.installationKey, analyzeManifest(ext));
+  }
+
+  const builtGraph = buildDependencyGraph(discovered.extensions);
+  diagnostics.push(...builtGraph.diagnostics);
+  const graphAnalysis = analyzeGraph(builtGraph.graph);
+  diagnostics.push(...graphAnalysis.diagnostics);
+
+  const codeResults = new Map<string, ScanResult>();
+  let done = 0;
+  const total = discovered.extensions.length;
+
+  await runWithConcurrency(discovered.extensions, config.concurrency, async (ext) => {
+    if (options.signal?.aborted) {
+      return;
+    }
+    try {
+      const result = await scanExtension(ext, {
+        maxFileBytes: config.maxFileBytes,
+        maxFilesPerExtension: config.maxFilesPerExtension,
+        maxTotalBytesPerExtension: config.maxTotalBytesPerExtension,
+        timeoutMs: config.timeoutMs,
+        concurrency: config.concurrency,
+      });
+      codeResults.set(ext.installationKey, result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'error',
+        message: `Static scan failed for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}: ${message}`,
+        path: ext.installDir,
+      });
+    } finally {
+      done++;
+      options.onProgress?.(done, total);
+    }
+  });
+
+  const threatIntelRequested = config.threatIntelEnabled && options.threatIntel !== undefined;
+  const metadataRequested = threatIntelRequested && config.metadataEnabled;
+  const intelFindings = new Map<string, readonly Finding[]>();
+  let enrichSummary: Pick<EnrichResult, 'requests' | 'diagnostics'> = {
+    requests: [],
+    diagnostics: [],
+  };
+  let cachePath: string | undefined;
+
+  if (threatIntelRequested && options.threatIntel && discovered.extensions.length > 0) {
+    const ti = options.threatIntel;
+    const deadline = createEnrichDeadline(config.timeoutMs, options.signal);
+    let lastPartial: EnrichPartial | null = null;
+
+    try {
+      const enriched = await enrichExtensions(
+        discovered.extensions,
+        ti.adapters,
+        config.metadataEnabled ? ti.metadataAdapter : null,
+        {
+          threatIntelEnabled: true,
+          metadataEnabled: config.metadataEnabled,
+          timeoutMs: config.timeoutMs,
+          signal: deadline.controller.signal,
+          cacheDir: ti.cacheDir,
+          blocklistUrl: config.blocklistUrl,
+          cacheKey: ti.cacheKey,
+          now: nowFn,
+          onPartial: (partial) => {
+            lastPartial = partial;
+          },
+          onCacheWrite: (payload) => {
+            const written = commitCache(payload, ti.cacheDir, ti.cacheKey);
+            if (written) {
+              cachePath = written;
+            }
+          },
+        },
+      );
+
+      for (const [key, findings] of enriched.findingsByExtension.entries()) {
+        intelFindings.set(key, findings);
+      }
+      enrichSummary = {
+        requests: enriched.requests,
+        diagnostics: enriched.diagnostics,
+      };
+
+      if (deadline.controller.signal.aborted) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Threat-intel enrichment hit the ${2 * config.timeoutMs + 2_000} ms deadline; kept settled verdicts and marked unsettled extensions unknown.`,
+        });
+        const snap = lastPartial as EnrichPartial | null;
+        const settled = new Set(snap ? snap.settledExtensionKeys : []);
+        for (const ext of discovered.extensions) {
+          const extKey = extensionKey(ext.id);
+          if (!settled.has(extKey) && !intelFindings.has(extKey)) {
+            intelFindings.set(extKey, [unknownIntelFinding(ext)]);
+          }
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (deadline.controller.signal.aborted && lastPartial !== null) {
+        const snap: EnrichPartial = lastPartial;
+        diagnostics.push({
+          level: 'warn',
+          message: `Threat-intel enrichment hit the ${2 * config.timeoutMs + 2_000} ms deadline; kept settled verdicts and marked unsettled extensions unknown.`,
+        });
+        for (const [key, findings] of snap.findingsByExtension.entries()) {
+          intelFindings.set(key, findings);
+        }
+        const settled = new Set(snap.settledExtensionKeys);
+        for (const ext of discovered.extensions) {
+          const extKey = extensionKey(ext.id);
+          if (!settled.has(extKey) && !intelFindings.has(extKey)) {
+            intelFindings.set(extKey, [unknownIntelFinding(ext)]);
+          }
+        }
+        enrichSummary = {
+          requests: snap.requests,
+          diagnostics: snap.diagnostics,
+        };
+      } else {
+        diagnostics.push({
+          level: 'error',
+          message: `Threat-intel phase failed unexpectedly: ${message}`,
+        });
+        for (const ext of discovered.extensions) {
+          const extKey = extensionKey(ext.id);
+          if (!intelFindings.has(extKey)) {
+            intelFindings.set(extKey, [unknownIntelFinding(ext)]);
+          }
+        }
+      }
+    } finally {
+      deadline.cleanup();
+    }
+  }
+
+  return finalizeScan({
+    config,
+    toolVersion: options.toolVersion,
+    generatedAt,
+    roots: discovered.roots,
+    extensions: discovered.extensions,
+    manifestFindings,
+    graphFindings: graphAnalysis.findingsByExtension,
+    codeResults,
+    intelFindings,
+    enrich: enrichSummary,
+    cachePath,
+    threatIntelRequested,
+    metadataRequested,
+    diagnostics,
+  });
+}

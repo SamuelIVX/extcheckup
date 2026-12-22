@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
-import { exportReportHandler, scanHandler, showReportHandler } from '../commands';
+import { exportReportHandler, showReportHandler } from '../commands';
 import { DEFAULT_CONFIG, readConfig } from '../config';
 import { activate, deactivate } from '../extension';
 import { extensionKey } from '../types';
@@ -39,7 +39,28 @@ function loadManifest(): ManifestShape {
 }
 
 function createMockContext(): vscode.ExtensionContext {
-  return { subscriptions: [] } as unknown as vscode.ExtensionContext;
+  const state = new Map<string, unknown>();
+  const secrets = new Map<string, string>();
+  return {
+    subscriptions: [],
+    globalStorageUri: { fsPath: '/tmp/extcheckup-test-storage' },
+    workspaceState: {
+      get: (key: string) => state.get(key),
+      update: async (key: string, value: unknown) => {
+        state.set(key, value);
+      },
+      keys: () => [...state.keys()],
+    },
+    secrets: {
+      get: async (key: string) => secrets.get(key),
+      store: async (key: string, value: string) => {
+        secrets.set(key, value);
+      },
+      delete: async (key: string) => {
+        secrets.delete(key);
+      },
+    },
+  } as unknown as vscode.ExtensionContext;
 }
 
 describe('Spec 01 — package.json manifest', () => {
@@ -228,10 +249,9 @@ describe('Spec 01 — extension activation and stubs', () => {
 
   it('stubHandlersResolveWithoutRejection', async () => {
     const context = createMockContext();
-    await expect(scanHandler(context)).resolves.toBeUndefined();
     await expect(showReportHandler(context)).resolves.toBeUndefined();
     await expect(exportReportHandler(context)).resolves.toBeUndefined();
-    expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(3);
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledTimes(2);
   });
 
   it('extensionModuleImportsNoFsOrNetwork', () => {
