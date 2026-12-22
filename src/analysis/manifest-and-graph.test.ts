@@ -11,7 +11,7 @@ import {
   extensionKey,
   type InstalledExtension,
 } from '../types';
-import { analyzeGraph, buildDependencyGraph, MAX_CYCLES } from './graph';
+import { analyzeGraph, buildDependencyGraph } from './graph';
 import { analyzeManifest } from './manifest';
 
 function makeExt(
@@ -431,9 +431,7 @@ describe('Spec 03 — buildDependencyGraph & analyzeGraph', () => {
     const run2 = analyzeGraph(buildDependencyGraph([...nodes].reverse()).graph);
 
     expect(
-      run1.diagnostics.some(
-        (d) => d.level === 'info' && d.message.includes(`${MAX_CYCLES}-cycle cap`),
-      ),
+      run1.diagnostics.some((d) => d.level === 'info' && d.message.includes('200-cycle cap')),
     ).toBe(true);
     const distinctCycles = new Set<string>();
     for (const findings of run1.findingsByExtension.values()) {
@@ -443,7 +441,7 @@ describe('Spec 03 — buildDependencyGraph & analyzeGraph', () => {
         }
       }
     }
-    expect(distinctCycles.size).toBe(MAX_CYCLES);
+    expect(distinctCycles.size).toBe(200);
     expect(run1.findingsByExtension).toEqual(run2.findingsByExtension);
   });
 });

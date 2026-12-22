@@ -17,6 +17,7 @@ import { sanitizeEvidence, sortFindings } from './rules-manifest';
 export const MAX_DELIVERY_PATHS = 10;
 export const MAX_PREFIXES_PER_TARGET = 10_000;
 export const MAX_CYCLES = 200;
+export const MAX_CYCLE_STEPS = 200_000;
 
 export interface GraphBuildResult {
   readonly graph: DependencyGraph;
@@ -187,18 +188,33 @@ function enumerateDeliveryPaths(
   const currentPath: string[] = [];
   const inPath = new Set<string>();
 
-  function dfs(node: string): void {
-    if (hitCap || truncatedMore) return;
-    const neighbors = outgoing.get(node);
-    if (!neighbors) return;
+  for (const start of sortedNodes) {
+    if (hitCap || truncatedMore) break;
+    if (start === targetKey) continue;
 
-    for (const next of neighbors) {
-      if (hitCap || truncatedMore) return;
-      if (inPath.has(next)) continue;
+    // Explicit stack avoids call-stack overflow on deep dependency chains.
+    currentPath.push(start);
+    inPath.add(start);
+    const frames: { node: string; nextIdx: number }[] = [{ node: start, nextIdx: 0 }];
+
+    while (frames.length > 0 && !hitCap && !truncatedMore) {
+      const top = frames[frames.length - 1];
+      if (!top) break;
+      const neighbors = outgoing.get(top.node);
+      if (!neighbors || top.nextIdx >= neighbors.length) {
+        frames.pop();
+        inPath.delete(top.node);
+        currentPath.pop();
+        continue;
+      }
+
+      const next = neighbors[top.nextIdx];
+      top.nextIdx++;
+      if (next === undefined || inPath.has(next)) continue;
 
       if (prefixesVisited >= MAX_PREFIXES_PER_TARGET) {
         hitCap = true;
-        return;
+        break;
       }
       prefixesVisited++;
 
@@ -210,7 +226,7 @@ function enumerateDeliveryPaths(
             retainedPaths.push(formatted);
           } else {
             truncatedMore = true;
-            return;
+            break;
           }
         }
         continue;
@@ -218,20 +234,11 @@ function enumerateDeliveryPaths(
 
       currentPath.push(next);
       inPath.add(next);
-      dfs(next);
-      inPath.delete(next);
-      currentPath.pop();
+      frames.push({ node: next, nextIdx: 0 });
     }
-  }
 
-  for (const start of sortedNodes) {
-    if (hitCap || truncatedMore) break;
-    if (start === targetKey) continue;
-    currentPath.push(start);
-    inPath.add(start);
-    dfs(start);
-    inPath.delete(start);
-    currentPath.pop();
+    currentPath.length = 0;
+    inPath.clear();
   }
 
   retainedPaths.sort(compareStrings);
@@ -261,11 +268,13 @@ function canonicalizeCycle(cycle: readonly string[]): string[] {
 interface CycleEnumResult {
   readonly cycles: readonly (readonly string[])[];
   readonly truncated: boolean;
+  readonly hitStepCap: boolean;
 }
 
 /**
- * Bounded Johnson's algorithm for enumerating simple directed cycles in
- * deterministic sorted node/neighbor order, capped at `maxCycles`.
+ * Bounded iterative Johnson's algorithm for enumerating simple directed cycles
+ * in deterministic sorted node/neighbor order, capped at `maxCycles` and
+ * `MAX_CYCLE_STEPS`.
  */
 function findSimpleCycles(
   sortedNodes: readonly string[],
@@ -274,7 +283,17 @@ function findSimpleCycles(
 ): CycleEnumResult {
   const cycles: string[][] = [];
   const seenCanonical = new Set<string>();
+  const rank = new Map<string, number>();
+  for (let i = 0; i < sortedNodes.length; i++) {
+    const node = sortedNodes[i];
+    if (node !== undefined) {
+      rank.set(node, i);
+    }
+  }
+
   let truncated = false;
+  let hitStepCap = false;
+  let steps = 0;
 
   for (let startIdx = 0; startIdx < sortedNodes.length && !truncated; startIdx++) {
     const startNode = sortedNodes[startIdx];
@@ -294,74 +313,98 @@ function findSimpleCycles(
       }
     }
 
-    const allowed = new Set(sortedNodes.slice(startIdx));
+    const isAllowed = (w: string): boolean => (rank.get(w) ?? -1) >= startIdx;
     const blocked = new Set<string>();
     const blockMap = new Map<string, Set<string>>();
     const stack: string[] = [];
 
-    const unblock = (node: string): void => {
-      blocked.delete(node);
-      const deps = blockMap.get(node);
-      if (!deps) return;
-      blockMap.delete(node);
-      for (const w of deps) {
-        if (blocked.has(w)) {
-          unblock(w);
+    const unblock = (root: string): void => {
+      const work = [root];
+      while (work.length > 0) {
+        const node = work.pop();
+        if (node === undefined) continue;
+        blocked.delete(node);
+        const deps = blockMap.get(node);
+        if (!deps) continue;
+        blockMap.delete(node);
+        for (const w of deps) {
+          if (blocked.has(w)) {
+            work.push(w);
+          }
         }
       }
     };
 
-    const circuit = (v: string): boolean => {
-      if (truncated) return false;
-      let foundCycle = false;
-      stack.push(v);
-      blocked.add(v);
+    const frames: { v: string; nextIdx: number; foundCycle: boolean }[] = [
+      { v: startNode, nextIdx: 0, foundCycle: false },
+    ];
+    stack.push(startNode);
+    blocked.add(startNode);
 
-      const neighbors = outgoing.get(v) ?? [];
-      for (const w of neighbors) {
-        if (truncated) break;
-        if (!allowed.has(w) || (v === w && v === startNode)) continue;
-        if (w === startNode) {
-          const canonical = canonicalizeCycle(stack);
-          const key = JSON.stringify(canonical);
-          if (!seenCanonical.has(key)) {
-            if (cycles.length >= maxCycles) {
-              truncated = true;
-              break;
+    while (frames.length > 0) {
+      const top = frames[frames.length - 1];
+      if (!top) break;
+      const neighbors = outgoing.get(top.v) ?? [];
+
+      if (truncated || top.nextIdx >= neighbors.length) {
+        frames.pop();
+        if (!truncated) {
+          if (top.foundCycle) {
+            unblock(top.v);
+          } else {
+            for (const w of neighbors) {
+              if (!isAllowed(w)) continue;
+              let set = blockMap.get(w);
+              if (!set) {
+                set = new Set();
+                blockMap.set(w, set);
+              }
+              set.add(top.v);
             }
-            seenCanonical.add(key);
-            cycles.push(canonical);
-          }
-          foundCycle = true;
-        } else if (!blocked.has(w)) {
-          if (circuit(w)) {
-            foundCycle = true;
           }
         }
-      }
-
-      if (foundCycle) {
-        unblock(v);
-      } else {
-        for (const w of neighbors) {
-          if (!allowed.has(w)) continue;
-          let set = blockMap.get(w);
-          if (!set) {
-            set = new Set();
-            blockMap.set(w, set);
-          }
-          set.add(v);
+        stack.pop();
+        const parent = frames[frames.length - 1];
+        if (parent && top.foundCycle) {
+          parent.foundCycle = true;
         }
+        continue;
       }
 
-      stack.pop();
-      return foundCycle;
-    };
+      if (steps >= MAX_CYCLE_STEPS) {
+        truncated = true;
+        hitStepCap = true;
+        continue;
+      }
+      steps++;
 
-    circuit(startNode);
+      const w = neighbors[top.nextIdx];
+      top.nextIdx++;
+      if (w === undefined || !isAllowed(w) || (top.v === w && top.v === startNode)) {
+        continue;
+      }
+
+      if (w === startNode) {
+        const canonical = canonicalizeCycle(stack);
+        const key = JSON.stringify(canonical);
+        if (!seenCanonical.has(key)) {
+          if (cycles.length >= maxCycles) {
+            truncated = true;
+            continue;
+          }
+          seenCanonical.add(key);
+          cycles.push(canonical);
+        }
+        top.foundCycle = true;
+      } else if (!blocked.has(w)) {
+        stack.push(w);
+        blocked.add(w);
+        frames.push({ v: w, nextIdx: 0, foundCycle: false });
+      }
+    }
   }
 
-  return { cycles, truncated };
+  return { cycles, truncated, hitStepCap };
 }
 
 /**
@@ -435,11 +478,13 @@ export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult {
     });
   }
 
-  const { cycles, truncated } = findSimpleCycles(sortedNodes, outgoing, MAX_CYCLES);
+  const { cycles, truncated, hitStepCap } = findSimpleCycles(sortedNodes, outgoing, MAX_CYCLES);
   if (truncated) {
     diagnostics.push({
       level: 'info',
-      message: `Cycle enumeration stopped at the ${MAX_CYCLES}-cycle cap.`,
+      message: hitStepCap
+        ? `Cycle enumeration stopped at the ${MAX_CYCLE_STEPS}-step work cap.`
+        : `Cycle enumeration stopped at the ${MAX_CYCLES}-cycle cap.`,
     });
   }
 
