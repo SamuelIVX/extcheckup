@@ -94,10 +94,10 @@ owner.
 | `discoverExtensions()` — `src/inventory/index.ts` | `02-extension-inventory.md` | `06`, `08` | Stable |
 | `analyzeManifest()`, `buildDependencyGraph()` → `GraphBuildResult`, `analyzeGraph()` → `GraphAnalysisResult` — `src/analysis/manifest.ts`, `src/analysis/graph.ts` | `03-manifest-and-graph-analysis.md` | `06`, `08` | Stable |
 | `scanExtension()`, `ScanOptions` (incl. `onPartial`), `ScanStats` (incl. `filesRead`, `bytesRead`, `filesSkipped`, `filesSkippedLowerBound`), `ScanResult` — `src/analysis/scanner.ts` | `04-static-code-scan.md` | `06`, `08` | Stable |
-| `ThreatIntelAdapter`, `MarketplaceMetadataAdapter`, `EnrichOptions` (incl. `signal`, `onPartial`), `EnrichPartial`, `EnrichResult` (incl. `cachePath?`), `enrichExtensions()` — `src/threat/` | `05-threat-intel-and-metadata.md` | `06`, `08` | Stable |
-| `scoreExtension()`, `runScan()`, `RunScanOptions` (incl. `threatIntel.cacheKey`), `finalizeScan()` — `src/scoring/`, `src/scan.ts` | `06-risk-scoring.md` | `07`, `08` | Stable |
+| `ThreatIntelAdapter`, `MarketplaceMetadataAdapter`, `EnrichOptions` (incl. `signal`, `onPartial`, `onCacheWrite`), `EnrichPartial`, `EnrichResult`, `CachePayload`, `commitCache()`, `enrichExtensions()` — `src/threat/` | `05-threat-intel-and-metadata.md` | `06`, `08` | Stable |
+| `scoreExtension()`, `runScan()`, `RunScanOptions` (incl. `threatIntel.cacheKey`), `ScanPhaseOutput` (incl. `cachePath?`), `finalizeScan()` — `src/scoring/`, `src/scan.ts` | `06-risk-scoring.md` | `07`, `08` | Stable |
 | `renderReportHtml()`, `renderReportMarkdown()`, `renderReportJson()` — `src/report/` | `07-report-and-ui.md` | `07` command wiring, `08` release checks | Stable |
-| `runScanInWorker()`, `SerializedScanOptions` (incl. `threatIntel.cacheKeyBase64` and test-only `fixture` tables), `WorkerResponse` (incl. `enrichPartial`) — `src/scanRunner.ts` | `08-hardening-and-release.md` | `src/commands.ts` (08) | Stable |
+| `runScanInWorker()`, `SerializedScanOptions` (incl. `threatIntel.cacheKeyBase64` and test-only `fixture` tables), `WorkerResponse` (incl. `enrichPartial`, `cacheWrite`) — `src/scanRunner.ts` | `08-hardening-and-release.md` | `src/commands.ts` (08) | Stable |
 
 **Ownership rule for `package.json`:** 01 creates the file with the full command + config
 surface. If a later spec needs a new setting, it adds the key and records it in this table —

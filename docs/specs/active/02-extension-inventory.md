@@ -37,7 +37,8 @@ manifest normalization; every later analysis phase consumes its output.
    root for the forks in Design, plus any path from `extCheckup.roots` and the `VSCODE_EXTENSIONS`
    environment variable, and SHALL record each probed root with `exists` and `extensionCount`.
 2. WHEN a probed root does not exist, THE SYSTEM SHALL record `exists: false` and continue
-   without emitting an error.
+   without emitting an error; its `ScannedRoot.path` SHALL be the absolute probe path as given
+   (a missing path has no `realpath`; `realpath` is required only for existing roots).
 3. WHEN a root exists but cannot be read (`EACCES`/`EPERM`), THE SYSTEM SHALL record a `warn`
    diagnostic naming the path and continue.
 4. WHEN a root contains a parseable `extensions.json` state file, THE SYSTEM SHALL use it as the
@@ -49,8 +50,11 @@ manifest normalization; every later analysis phase consumes its output.
    accepted as `{ path }`, `{ relativeLocation }` (resolved against the extensions root), or a
    string path (absolute, else resolved against the extensions root); R8 containment applies
    after resolution.
-5. WHEN `extensions.json` is absent or unparseable, THE SYSTEM SHALL fall back to scanning
-   immediate subdirectories whose name matches `publisher.name-<semver>`.
+5. WHEN `extensions.json` is absent or fails at the **file level** (unreadable, malformed JSON,
+   or top-level value is not an array), THE SYSTEM SHALL fall back to scanning immediate
+   subdirectories whose name matches `publisher.name-<semver>`. A structurally valid array is
+   authoritative: per-entry validation errors skip only that entry (Failure 8) and SHALL NOT
+   trigger directory fallback.
 6. WHEN a candidate extension's `package.json` is missing, unparseable, or lacks a non-empty
    `name`, `publisher`, or `version`, THE SYSTEM SHALL skip it, record an `error` diagnostic
    naming the path, and SHALL NOT throw.
@@ -72,8 +76,8 @@ manifest normalization; every later analysis phase consumes its output.
     `installationKey`, and SHALL return at most one entry per `installationKey` — distinct
     installations of the same `publisher.name@version` in different forks (or paths) SHALL all
     be kept.
-11. WHEN two probed roots resolve to the same `realpath`, THE SYSTEM SHALL scan it once and
-    attribute it to the first fork that named it.
+11. WHEN two existing probed roots resolve to the same `realpath`, THE SYSTEM SHALL scan it
+    once and attribute it to the first fork that named it.
 12. WHEN `extCheckup.roots` or `VSCODE_EXTENSIONS` supplies a path, THE SYSTEM SHALL tag its
     extensions with fork `custom`.
 13. WHEN a fork's user-data directory exists, THE SYSTEM SHALL enumerate
@@ -96,7 +100,11 @@ manifest normalization; every later analysis phase consumes its output.
    accept it as a string and SHALL order by semver-aware comparison that treats prerelease as
    lower than the release.
 4. WHEN an extension directory name and its manifest disagree on publisher/name/version, THE
-   SYSTEM SHALL trust the **manifest** and record a `warn` diagnostic.
+   SYSTEM SHALL trust the **manifest** and record a `warn` diagnostic. A directory name that can
+   parse more than one way (e.g. `pub.demo-1.0.0-2.0.0` as `demo` + `1.0.0-2.0.0` or
+   `demo-1.0.0` + `2.0.0`) SHALL be disambiguated using the manifest's publisher/name/version
+   before reporting a disagreement or grouping versions; a warning is emitted only when no valid
+   split matches the manifest.
 5. WHEN a manifest is valid JSON but a field has the wrong type (e.g. `publisher: 42`), THE
    SYSTEM SHALL treat it as missing and skip with an `error` diagnostic.
 6. WHEN the same extension id appears via two forks (e.g. installed in both VS Code and Cursor),
@@ -122,6 +130,10 @@ manifest normalization; every later analysis phase consumes its output.
   Failure 8).
 - A profile-only extension listed in `profiles/<id>/extensions.json` but absent from the
   default file is discovered (R4, R13).
+- A parseable `extensions.json` with one unusable entry and one valid entry keeps the valid
+  entry and does not fall back to directory scanning (R5, Failure 8).
+- `pub.demo-1.0.0-2.0.0` containing a manifest `pub.demo@1.0.0-2.0.0` is parsed as name `demo`
+  with no disagreement warning (Failure 4).
 - The same `publisher.name@version` installed under two forks yields two entries with distinct
   `installationKey`s (R10, Failure 6).
 - A `.obsolete` directory is skipped in fallback mode with an `info` diagnostic (R14).
@@ -133,6 +145,8 @@ manifest normalization; every later analysis phase consumes its output.
 - Two profiles in one fork referencing two different versions of the same extension yield two
   installations (R4, R7, R10).
 - A symlinked extension dir pointing outside the root is skipped with a diagnostic (R8).
+- A custom root of `/` (or a Windows drive root ending in a separator) accepts extensions
+  directly inside it while still rejecting sibling-prefix lookalikes (R8).
 - A `package.json` symlink pointing outside the root — or to a sibling extension's manifest
   inside the same root — is skipped with a diagnostic (R8).
 - A `main` of `../../evil.js` yields `mainEntry: null` and a `warn` diagnostic (R9).
@@ -190,24 +204,33 @@ error.
 **Directory-name parse** (fallback when `extensions.json` is absent):
 `^(?<publisher>[^.]+)\.(?<name>.+)-(?<version>\d+\.\d+\.\d+(?:[-+].*)?)$` — the version is
 anchored on a leading `major.minor.patch` so a `-` inside the name (e.g.
-`ms-vscode.cpptools-1.2.3`) is not mis-split. Manifest wins on disagreement (Failure 4).
+`ms-vscode.cpptools-1.2.3`) is not mis-split. The pattern is still ambiguous for numeric
+prereleases (`pub.demo-1.0.0-2.0.0`), so when the directory has a readable manifest, candidate
+splits are compared against the manifest's publisher/name/version and the matching split wins
+before any disagreement warning or version grouping; manifest wins on disagreement (Failure 4).
 
 **`extensions.json` handling** (`src/inventory/extensions-json.ts`): the state file is an array
 of `{ identifier: { id }, version, location: { path } | { relativeLocation } | string,
 metadata?: { ... } }`. [assumed] exact shape; parse defensively, resolve `relativeLocation` or a
 relative string `location` against the extensions root (absolute paths are used as-is), apply
-R8 containment to the resolved directory, validate each element, and fall back to directory
-scanning on any structural error. [verified] the file exists at the extensions root in recent VS Code builds;
+R8 containment to the resolved directory, and validate each element. File-level errors
+(unreadable, malformed JSON, non-array top level) trigger directory-scan fallback; per-entry
+errors (missing identifier/version or unusable location) skip only that entry with a `warn`
+diagnostic and keep the file authoritative (R5, Failure 8). [verified] the file exists at the extensions root in recent VS Code builds;
 shape is [assumed].
 
-**Containment** (`src/inventory/manifest.ts`): `const root = await realpath(rootPath)`; for each
-candidate `const real = await realpath(candidate)`; skip unless `real === root ||
-real.startsWith(root + sep)`. The manifest is then checked against the resolved `installDir`
-itself: `const dir = await realpath(installDir)`; `const manifest = await realpath(dir +
-'/package.json')`; skip unless `manifest === dir || manifest.startsWith(dir + sep)` — so a
-manifest symlink cannot pull in a sibling extension's manifest even inside the same root. This
-is the single chokepoint that enforces TM-10. Each installed extension records `rootPath =
-root`.
+**Containment** (`src/inventory/manifest.ts`): a helper `isInside(root, p)` returns
+`p === root || p.startsWith(root.endsWith(sep) ? root : root + sep)` — appending `sep` only
+when `root` does not already end with one, so filesystem roots (`/`, Windows drive roots)
+accept their children while non-root prefixes still reject sibling lookalikes (`/root-evil`).
+For each candidate: `const root = await realpath(rootPath)`; `const real = await
+realpath(candidate)`; skip unless `isInside(root, real)`. The manifest is then checked against
+the resolved `installDir` itself: `const dir = await realpath(installDir)`; `const manifest =
+await realpath(dir + '/package.json')`; skip unless `isInside(dir, manifest)` — so a manifest
+symlink cannot pull in a sibling extension's manifest even inside the same root. This is the
+single chokepoint that enforces TM-10. Each installed extension records `rootPath = root`.
+Missing roots are never passed through `realpath`: they are recorded with `exists: false` and
+their absolute probe path (R2).
 
 ## Current State
 - Fork extension paths: see the table above; the five mainstream ones are [verified] from public
@@ -230,6 +253,9 @@ root`.
 - `unreadableRootWarnsAndContinues` (R3)
 - `extensionsJsonIsAuthoritativeWhenPresent` (R4)
 - `stateFileLocationFormsResolved` (R4, Failure 8)
+- `stateFileEntryErrorDoesNotTriggerDirectoryFallback` (R5, Failure 8)
+- `numericPrereleaseDirNameDisambiguatedByManifest` (Failure 4)
+- `filesystemRootContainmentAcceptsChildren` (R8)
 - `fallsBackToDirectoryScanWithoutExtensionsJson` (R5)
 - `malformedManifestSkippedWithErrorDiagnostic` (R6)
 - `multipleVersionsKeepHighestInFallbackAndWarn` (R7)
@@ -246,10 +272,13 @@ root`.
 - `extraRootTaggedCustom` (R12)
 - `prereleaseVersionOrderedBelowRelease` (Failure 3)
 - High-risk mutants to kill: `startsWith(root)` without the separator guard (would accept
-  `/root-evil`); `<` vs `<=` in semver comparison (R7); swallowing the `EACCES` instead of
-  recording it (R3); containment checked on the extension directory but not on `package.json`
-  (R8); rejecting the whole state file or skipping entries when `location.relativeLocation` or
-  a string `location` is present (R4).
+  `/root-evil`); unconditional `root + sep` breaking a `/` root (R8); `<` vs `<=` in semver
+  comparison (R7); swallowing the `EACCES` instead of recording it (R3); containment checked on
+  the extension directory but not on `package.json` (R8); rejecting the whole state file or
+  skipping entries when `location.relativeLocation` or a string `location` is present (R4);
+  falling back to directory scanning on a per-entry error in a valid array (R5, Failure 8);
+  first-regex-split parsing `pub.demo-1.0.0-2.0.0` as `demo-1.0.0`@`2.0.0` and emitting a false
+  disagreement warning (Failure 4).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`.

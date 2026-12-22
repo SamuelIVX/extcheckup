@@ -60,9 +60,12 @@ escalate above what any single signal would.
    2_000` ms (one request timeout, its single retry, and 2 s grace), passed to
    `enrichExtensions` as `EnrichOptions.signal`; WHEN the deadline fires, enrichment is aborted
    and handled as Failure 5 — the local results are always preserved.
-9. WHEN `runScan` builds the report, THE SYSTEM SHALL sort `extensions` by severity desc then
-   `installationKey` asc, and SHALL compute `summary` counts (`total` plus one per `Severity`)
-   over the extensions included after the threshold filter.
+9. WHEN `runScan` builds the report, THE SYSTEM SHALL sort `extensions` by severity desc, then
+   `extensionKey` asc (plain string comparison of the encoded key — never by comparing
+   `installationKey`, whose nested JSON encoding reorders e.g. publishers `a` and `a-`), then
+   `installationKey` asc only as the tie-break for duplicate identities (same `extensionKey`
+   installed in multiple roots); it SHALL compute `summary` counts (`total` plus one per
+   `Severity`) over the extensions included after the threshold filter.
 10. WHEN `config.severityThreshold` is set, THE SYSTEM SHALL exclude extensions whose
     `severity` ranks below it from `report.extensions` and from `summary`, and SHALL set
     `report.discovered` to the number of installations discovered before filtering.
@@ -80,8 +83,9 @@ escalate above what any single signal would.
     `filesRead`/`filesSkipped`/`bytesRead` summed from the 04 `ScanStats` with
     `filesSkippedLowerBound` true when any extension's `ScanStats.filesSkippedLowerBound` is
     true, `networkRequests` from `EnrichResult.requests` (empty when intel is disabled),
-    `filesWritten` listing the cache file path when the scan wrote one, and
-    `threatIntelRequested` / `metadataRequested` reflecting the effective settings.
+    `filesWritten` listing `ScanPhaseOutput.cachePath` when the caller committed the cache this
+    run (05 R11), and `threatIntelRequested` / `metadataRequested` reflecting the effective
+    settings.
 
 ## Failure Modes & Edge Cases
 1. WHEN the sum of weights exceeds 100, THE SYSTEM SHALL clamp to 100 and SHALL still list every
@@ -102,7 +106,8 @@ escalate above what any single signal would.
 6. WHEN `now()` returns an invalid date, THE SYSTEM SHALL still emit a string timestamp (the
    report must never throw on formatting).
 7. WHEN two extensions have the same score and severity, THE SYSTEM SHALL order them by
-   `extensionKey` so ordering is stable.
+   `extensionKey` asc, then `installationKey` asc for duplicate identities (same `extensionKey`),
+   so ordering is stable and the installation tie-break never overrides `extensionKey` order.
 
 ## Acceptance Criteria
 - A table-driven test asserts `score`/`severity` for a representative finding set per threshold
@@ -122,7 +127,10 @@ escalate above what any single signal would.
 - A default-config `runScan` reports `activity.networkRequests: []` and
   `activity.filesWritten: []` (R15).
 - With intel enabled, `activity.networkRequests` lists the blocklist URL with its purpose and
-  status, and `activity.filesWritten` lists only the storage cache path (R15).
+  status, and `activity.filesWritten` lists only the storage cache path committed by the caller
+  (R15).
+- Tied extensions with publishers `a` and `a-` sort `a` before `a-`; duplicate identities sort
+  by `installationKey` without overriding `extensionKey` order (R9, Failure 7).
 - A `severityThreshold: 'high'` report contains only `high`/`critical` extensions (R10).
 - `activity.filesSkippedLowerBound` is true when any extension's scan stopped at
   `maxFilesPerExtension` and false when all skips were exact (R15).
@@ -174,7 +182,8 @@ export interface ScanPhaseOutput {
   readonly graphFindings: ReadonlyMap<string, readonly Finding[]>;
   readonly codeResults: ReadonlyMap<string, ScanResult>; // by installationKey
   readonly intelFindings: ReadonlyMap<string, readonly Finding[]>; // by extensionKey (identity)
-  readonly enrich: Pick<EnrichResult, 'requests' | 'diagnostics' | 'cachePath'>;
+  readonly enrich: Pick<EnrichResult, 'requests' | 'diagnostics'>;
+  readonly cachePath?: string; // set when this run's caller committed a cache file (05 R11)
   readonly threatIntelRequested: boolean;
   readonly metadataRequested: boolean;
   readonly diagnostics: readonly ScanDiagnostic[]; // discovery + any phase-level diagnostics
@@ -214,6 +223,11 @@ attributed to the highest matching escalation's `RiskReason` (R4):
 **Reasons** (`reasons.ts`): a `Record<FindingCode, string>` of plain-English sentences (e.g.
 `CHILD_PROCESS: "Runs external programs via child_process — a capability used to execute shell
 commands."`). Kept in one file so wording is reviewed once.
+
+**Cache commit (`runScan`):** `runScan` supplies `onCacheWrite` to `enrichExtensions` and
+commits via 05's `commitCache(payload, cacheDir, cacheKey)`, recording the returned path as
+`ScanPhaseOutput.cachePath` so `finalizeScan` can list it in `activity.filesWritten` even if
+the write happened just before a worker was terminated (05 R11, 08).
 
 **Orchestration order** (`runScan`): sequential discovery; manifest + graph findings computed
 in memory (graph diagnostics kept); `scanExtension` run per extension with `config.concurrency`
@@ -262,12 +276,15 @@ assembles the report from the collected results.
 - `throwingScannerIsCaughtAndExtensionStillPresent` (R12, Failure 4–5)
 - `throwingThreatIntelYieldsUnknownAndStillScores` (Failure 5)
 - `enrichDeadlineAbortYieldsUnknownAndKeepsLocalResults` (R8, Failure 5)
+- `tiedExtensionsSortByExtensionKeyThenInstallationKey` (R9, Failure 7)
+- `activityListsCacheCommittedByCaller` (R15)
 - `disabledIntelNeverCreatesCacheKey` (R13, Failure 5)
 - `emptyRootYieldsValidReport` (Failure 4)
 - High-risk mutants to kill: threshold `>=` vs `>` at each boundary (R3); escalation delta
   computed as `floor` instead of `floor - raw` (R4); duplicate codes summed twice (Failure 3);
   summary counting filtered extensions (R10); `KNOWN_MALICIOUS` branch ordered after the clamp
-  so it can be diluted (R2).
+  so it can be diluted (R2); sorting by `installationKey` before `extensionKey` or omitting the
+  duplicate-identity `installationKey` tie-break (R9, Failure 7).
 
 ## Constraints
 - Dependencies: `01`, `02`, `03`, `04`, `05` — this is the first phase that imports all of them.

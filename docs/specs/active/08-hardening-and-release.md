@@ -224,6 +224,7 @@ type WorkerResponse =
   | { type: 'prepared'; prepared: PreparedScan }
   | { type: 'enriched'; enrich: EnrichResult }
   | { type: 'enrichPartial'; partial: EnrichPartial }
+  | { type: 'cacheWrite'; payload: CachePayload }
   | { type: 'partial'; installationKey: string; findings: readonly Finding[];
       diagnostics: readonly ScanDiagnostic[]; stats: ScanStats }
   | { type: 'scanned'; installationKey: string; result: ScanResult }
@@ -241,7 +242,8 @@ export function runScanInWorker(opts: RunScanInWorkerOptions): Promise<ScanRepor
 worker builds `now = () => new Date(iso)`; progress arrives via worker messages, not a
 callback), plus adapter names (workers construct the blocklist/metadata adapters themselves;
 the cache HMAC key from `SecretStorage` is serialized as base64 `cacheKeyBase64` and passed
-only when threat intel is enabled; no keyed feed secret is passed unless configured). For
+only when threat intel is enabled; the worker uses it to validate cache reads, and the parent
+keeps the `Buffer` for commits; no keyed feed secret is passed unless configured). For
 tests, `SerializedScanOptions.threatIntel.fixture` MAY carry plain serializable fixture data —
 `{ verdicts: Record<string, 'malicious' | 'suspicious' | 'clean' | 'unknown'>; metadata:
 Record<string, MarketplaceMetadata> }` — from which the worker constructs `FixtureFeedAdapter`
@@ -249,21 +251,26 @@ Record<string, MarketplaceMetadata> }` — from which the worker constructs `Fix
 test uses it with no network access. `PreparedScan` carries the extensions, roots,
 manifest/graph findings, effective request flags, and diagnostics from discovery and
 manifest/graph analysis. The `enrich` task streams `EnrichPartial` snapshots (`enrichPartial`
-messages) and returns the final `EnrichResult`; on failure, timeout, or crash the runner keeps
-the last partial snapshot and synthesizes `THREAT_INTEL_UNKNOWN` findings only for extensions
-without a settled verdict. Workers import only core modules — hence R1.
+messages) and returns the final `EnrichResult`; its `onCacheWrite` callback posts a
+`cacheWrite` message instead of touching disk, and the runner commits the payload via 05's
+`commitCache(payload, cacheDir, cacheKey)`, keeping the returned `cachePath` in its own phase
+output so `activity.filesWritten` always includes it — even if the worker crashes or is killed
+immediately after the rename (05 R11). On failure, timeout, or crash the runner keeps the last
+partial snapshot and synthesizes `THREAT_INTEL_UNKNOWN` findings only for extensions without a
+settled verdict. Workers import only core modules — hence R1.
 
 **Isolation model.** `runScanInWorker` keeps the extension host responsive and isolates every
 attacker-influenced phase without losing completed work: (1) one task worker runs `prepare`
 (discovery 02, manifest 03, graph 03) under a hard deadline of `config.timeoutMs + 2_000` ms;
 a prepare crash or timeout is fatal to the scan (Failure 1–2); (2) on `prepared`, the runner
 starts one `enrich` task worker in parallel with the static scans under a hard deadline of
-`2 * config.timeoutMs + 2_000` ms — if it crashes, errors, or exceeds the deadline, the worker
-is terminated and the runner continues with the last streamed `EnrichPartial` (settled
-verdicts, findings, diagnostics, request records), emitting `THREAT_INTEL_UNKNOWN` only for
-extensions without a settled verdict when intel was enabled and recording a `warn` (deadline)
-or `error` (crash) diagnostic, so a hung feed can never lose the local report or completed
-verdicts; (3) the runner dispatches one `scan` task per
+`2 * config.timeoutMs + 2_000` ms; cache writes are committed by the parent runner (never the
+worker), so `activity.filesWritten` survives a crash or kill — if it crashes, errors, or
+exceeds the deadline, the worker is terminated and the runner continues with the last streamed
+`EnrichPartial` (settled verdicts, findings, diagnostics, request records), emitting
+`THREAT_INTEL_UNKNOWN` only for extensions without a settled verdict when intel was enabled and
+recording a `warn` (deadline) or `error` (crash) diagnostic, so a hung feed can never lose the
+local report or completed verdicts; (3) the runner dispatches one `scan` task per
 extension to a pool of at most `config.concurrency` task workers, and each task's `onPartial`
 callback is forwarded as a `partial` message (findings, diagnostics, stats) after every file;
 (4) the runner arms a per-task timer at `config.timeoutMs + 2_000` ms — when it fires, it
@@ -357,6 +364,7 @@ gates except the 10 s oracle bound.
 - `enrichmentTimeoutKeepsLocalReportAndUnknownVerdicts` (R2, Failure 2)
 - `enrichmentTimeoutKeepsCompletedVerdictsAndRequests` (R2, Failure 2)
 - `enrichWorkerCrashKeepsCompletedVerdicts` (Failure 1)
+- `cacheWriteRecordedEvenWhenWorkerTerminated` (05 R11, Failure 2)
 - `workerCrashDoesNotMarkTimedOut` (Failure 1)
 - `workerPathOracleUsesFixtureTablesWithoutNetwork` (Constraints)
 - `workerCrashContinuesRemainingExtensions` (Failure 1)
@@ -386,7 +394,8 @@ gates except the 10 s oracle bound.
   enrichment sharing the prepare deadline so a slow feed discards local results (R2); forcing
   `timedOut: true` on a worker crash (Failure 1); discarding settled enrichment verdicts or
   request records on deadline/crash (Failure 2); publish workflow re-packaging instead of
-  publishing the attested `--packagePath` archive (R14).
+  publishing the attested `--packagePath` archive (R14); the worker writing the cache itself
+  instead of the parent committing it, so a post-rename crash drops `filesWritten` (05 R11).
 
 ## Constraints
 - Dependencies: all of `01`–`07`. This is the final gate.

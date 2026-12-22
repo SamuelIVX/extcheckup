@@ -44,9 +44,13 @@ with the static findings from 04.
    `metadataEnabled` has no effect unless `threatIntelEnabled` is also `true`.
 2. WHEN `threatIntelEnabled` is `true`, THE SYSTEM SHALL fetch the blocklist URL over HTTPS and
    SHALL accept it only if it parses as JSON with a `malicious` array of strings; it SHALL match
-   by lowercased `publisher.name` (identity-level, all versions).
-3. WHEN an extension's id is present in the blocklist, THE SYSTEM SHALL emit `KNOWN_MALICIOUS`
-   (critical) with the blocklist URL in `Finding.reference` (https URL only).
+   by lowercased `publisher.name` (identity-level, all versions) **only for identities the
+   dot-joined feed format represents unambiguously — neither `publisher` nor `name` contains a
+   `.`**. An identity with a `.` in either part (e.g. `a.b` + `c` vs `a` + `b.c`, both mapping
+   to `a.b.c`) SHALL NOT be matched against the blocklist; its blocklist verdict is `unknown`
+   (fail-closed), and the JSON `extensionKey` does not resolve this earlier ambiguity.
+3. WHEN an extension's unambiguous id is present in the blocklist, THE SYSTEM SHALL emit
+   `KNOWN_MALICIOUS` (critical) with the blocklist URL in `Finding.reference` (https URL only).
 4. WHEN the blocklist request fails, times out, returns a non-2xx status, returns non-JSON, or
    fails the shape check, THE SYSTEM SHALL record a `warn` diagnostic and SHALL emit
    `THREAT_INTEL_UNKNOWN` (info) for each extension — and SHALL NOT emit `clean`.
@@ -71,14 +75,18 @@ with the static findings from 04.
     `options.timeoutMs`, at most one retry with backoff, and a bounded concurrency (at most 2
     requests in flight), and SHALL derive every request's abort signal from `options.signal`;
     an aborted call SHALL fail closed (`unknown`) without throwing.
-11. WHEN writing the cache, THE SYSTEM SHALL write atomically (temp file + rename) under the
-    provided `cacheDir` with a `cacheVersion` and an HMAC-SHA256 over the canonical JSON payload
-    keyed by a per-install secret in `SecretStorage` (created on first use); on read it SHALL
-    validate version, schema, and HMAC, and treat an invalid or unsigned cache as empty. The
+11. WHEN a fresh fetch yields data to persist, THE SYSTEM SHALL build a `CachePayload` and
+    invoke `EnrichOptions.onCacheWrite(payload)` at most once; `enrichExtensions` SHALL NOT
+    write cache files itself. The **caller** (in-process `runScan` or the 08 runner) SHALL own
+    the commit via `commitCache(payload, cacheDir, cacheKey)`: write atomically (temp file +
+    rename) under `cacheDir` with a `cacheVersion` and an HMAC-SHA256 over the canonical JSON
+    payload keyed by the per-install secret in `SecretStorage` (created on first use), return
+    the written path, and record it in its own `activity.filesWritten`. On read, version,
+    schema, and HMAC are validated and an invalid or unsigned cache is treated as empty. The
     blocklist payload SHALL record the `url` it was fetched from and be reused only when that
-    URL matches the configured `blocklistUrl` (R5). It SHALL set `EnrichResult.cachePath` to the
-    cache file path **only when this run wrote the file** (absent when a fresh cache was used,
-    intel was disabled, or the write failed).
+    URL matches the configured `blocklistUrl` (R5). Because the parent owns the commit and its
+    accounting, a worker crash or kill immediately after the rename cannot omit the path from
+    `filesWritten`.
 12. WHEN an expired cache entry said an extension was **not listed** (`clean`) and the refresh
     fails, THE SYSTEM SHALL report `unknown` (never `clean`); WHEN the expired entry said
     `malicious`, THE SYSTEM SHALL keep `malicious` and record a `warn` diagnostic that the
@@ -105,6 +113,9 @@ with the static findings from 04.
    and not retry more than once.
 5. WHEN an extension id has mixed casing, THE SYSTEM SHALL normalize both sides to lowercase
    before matching.
+5a. WHEN an extension's publisher or name contains `.`, its `publisher.name` feed id is
+   ambiguous; THE SYSTEM SHALL NOT match it against the blocklist and SHALL treat that feed's
+   verdict for it as `unknown` (R2).
 6. WHEN the cache directory does not exist, THE SYSTEM SHALL create it; if creation fails, THE
    SYSTEM SHALL skip caching with a `warn` diagnostic and still return results.
 7. WHEN a cache entry is expired, THE SYSTEM SHALL refetch; if the refetch fails, a stale
@@ -135,8 +146,8 @@ with the static findings from 04.
   exactly at their boundaries, and nothing for `null` fields (R8).
 - A metadata 500 does not fail the scan (R9).
 - A corrupt/old-version/unsigned/HMAC-mismatched cache is treated as empty (R11, Failure 6).
-- `EnrichResult.cachePath` is set only on the run that wrote the cache; a fresh-cache run leaves
-  it absent (R11, R5).
+- `onCacheWrite` is invoked only on a run that fetched fresh data; a fresh-cache run and a
+  failed write emit no committed path (R11, R5).
 - A malicious feed plus a failed feed yields `malicious`; a clean feed plus a failed feed yields
   `unknown`, never `clean` (Failure 8).
 
@@ -161,10 +172,20 @@ export interface EnrichOptions {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;        // enrichment deadline (06 R8, 08); aborts in-flight requests
   readonly onPartial?: (partial: EnrichPartial) => void; // progress snapshots for 06/08 retention
+  readonly onCacheWrite?: (payload: CachePayload) => void; // caller commits atomically (R11)
   readonly cacheDir: string;
   readonly blocklistUrl: string;
-  readonly cacheKey: Buffer;            // per-install HMAC key from SecretStorage
+  readonly cacheKey: Buffer;            // per-install HMAC key for cache read validation (and caller commit)
 }
+export interface CachePayload {
+  readonly cacheVersion: 1;
+  readonly payload: {
+    readonly blocklist: { readonly fetchedAt: string; readonly url: string; readonly ids: readonly string[] };
+    readonly metadata: Readonly<Record<string, { readonly fetchedAt: string; readonly value: MarketplaceMetadata }>>;
+  };
+}
+/** Caller-owned atomic cache commit: HMAC + temp-file + rename; returns path or null on failure. */
+export function commitCache(payload: CachePayload, cacheDir: string, cacheKey: Buffer): string | null;
 export interface EnrichPartial {
   readonly findingsByExtension: ReadonlyMap<string, readonly Finding[]>; // by extensionKey
   readonly settledExtensionKeys: readonly string[]; // extensionKeys with a final verdict
@@ -177,7 +198,6 @@ export interface EnrichResult {
   readonly findingsByExtension: ReadonlyMap<string, readonly Finding[]>;
   readonly requests: readonly NetworkRequest[]; // every attempted request, for the activity log
   readonly diagnostics: readonly ScanDiagnostic[];
-  readonly cachePath?: string; // set only when this run wrote the cache file
 }
 export function enrichExtensions(
   extensions: readonly InstalledExtension[],
@@ -206,10 +226,14 @@ export function enrichExtensions(
   changes, metadata findings simply disappear — the scan still succeeds.
 - **Socket.dev** (experimental extension scanning) is noted as a future adapter; not implemented.
 
-**Cache (`cache.ts`).** `{ cacheVersion: 1, payload: { blocklist: { fetchedAt, url, ids:
-string[] }, metadata: { [extensionKey]: { fetchedAt, value: MarketplaceMetadata } } }, hmac }`
-where `hmac` is HMAC-SHA256 over the canonical JSON of `payload` with `cacheKey`; the blocklist
-entry is reused only when `url` equals the configured `blocklistUrl`. TTL: blocklist 24 h,
+**Cache (`cache.ts`).** The on-disk file is `{ cacheVersion: 1, payload: { blocklist:
+{ fetchedAt, url, ids: string[] }, metadata: { [extensionKey]: { fetchedAt, value:
+MarketplaceMetadata } } }, hmac }` where `hmac` is HMAC-SHA256 over the canonical JSON of
+`payload` with `cacheKey`; the blocklist entry is reused only when `url` equals the configured
+`blocklistUrl`. `enrichExtensions` only reads and validates; when new data should be persisted
+it calls `onCacheWrite(payload)`, and the caller invokes `commitCache(payload, cacheDir,
+cacheKey)` (exported from `src/threat/cache.ts`) to write atomically and record the path in its
+own activity accounting (R11). TTL: blocklist 24 h,
 metadata 7 d (from each metadata entry's own `fetchedAt`, not `lastUpdated`). Read → validate
 version + schema + HMAC → use; write atomically under `cacheDir`. Never stores source or
 evidence. Threat-model note: the HMAC stops a malicious extension from editing the cache to hide
@@ -254,7 +278,8 @@ this blocklist"* and MUST be rendered that way — never as "safe". This is enfo
 - `staleCleanRefreshFailureYieldsUnknown` (R12)
 - `staleMaliciousKeptWithDiagnostic` (R12)
 - `feedsMergeMaliciousWinsAndFailedFeedYieldsUnknown` (Failure 8)
-- `cachePathReportedOnlyWhenWritten` (R11)
+- `cacheWriteDelegatedToCallerOnlyWhenFetched` (R11)
+- `dottedIdentityNotMatchedInBlocklist` (R2, Failure 5a)
 - `mixedCaseIdMatchesLowercased` (Failure 5)
 - `emptyBlocklistMergesWithOtherFeeds` (Failure 2, Failure 8)
 - `cacheBoundToSourceUrl` (R5, R11)
@@ -266,7 +291,9 @@ this blocklist"* and MUST be rendered that way — never as "safe". This is enfo
   cache TTL comparison `<` vs `<=` (R5); metadata threshold `< 1000` vs `<= 1000`; retry loop
   allowing 2 retries; dropping the `https:` check; feed merge letting `clean` outrank a failed
   feed's `unknown` (Failure 8); reusing a cached blocklist after `blocklistUrl` changed (R5);
-  dropping settled verdicts, findings, or request records on abort (Failure 9).
+  dropping settled verdicts, findings, or request records on abort (Failure 9); matching a
+  dotted-publisher identity against the blocklist (R2, Failure 5a); `enrichExtensions` writing
+  the cache itself instead of delegating to the caller (R11).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

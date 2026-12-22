@@ -90,9 +90,11 @@ discover installed extensions
 ```
 
 Scoring is always deterministic for a given set of findings. With threat intel off (the
-default), findings are deterministic too — the same extensions, files, and settings produce the
-same findings and scores, and only the report's `generatedAt` timestamp changes. With threat
-intel on, feed results can change between runs, so findings can change as feeds update. There is no AI in the loop by design: an auditor that cannot explain *why* it scored
+default), completed scans are deterministic too — the same extensions, files, and settings
+produce the same findings and scores, and only the report's `generatedAt` timestamp changes. A
+scan that hits the per-extension time budget returns the partial findings reached before the
+deadline, so those partial results can vary between runs. With threat intel on, feed results
+can change between runs, so findings can change as feeds update. There is no AI in the loop by design: an auditor that cannot explain *why* it scored
 something is worse than useless.
 
 ## Why trust ExtCheckup?

@@ -229,7 +229,7 @@ export interface InstalledExtension {
 }
 
 export interface ScannedRoot {
-  readonly path: string;          // realpath of the probed root
+  readonly path: string;          // existing root: realpath; missing root: absolute probe path (no realpath exists)
   readonly fork: EditorFork;
   readonly exists: boolean;
   readonly extensionCount: number;

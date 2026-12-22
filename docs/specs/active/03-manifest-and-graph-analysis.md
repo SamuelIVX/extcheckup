@@ -58,12 +58,15 @@ transitive delivery paths across the installed set.
    `TRANSITIVE_DEPENDENCY` (medium) on that extension, naming in `detail` up to 10 delivery
    paths from the declaring root installation(s) to the target (e.g. `A → B → C`), whether the
    final edge was a dependency or a pack entry. Direct resolved edges into the target SHALL be
-   retained first — one path per direct source, sources in `installationKey` asc order — so a
-   direct delivery edge is never lost when the work cap is hit; remaining paths are enumerated
-   in deterministic order (roots by `installationKey` asc, edges by target key asc) under a
-   hard work cap of 10,000 visited path prefixes per target; it SHALL NOT compute an exact
-   total, which can be factorial on dense graphs. When more than 10 paths exist, or the work
-   cap is reached,
+   retained first, sources in `installationKey` asc order, **capped at 10 direct paths** — so a
+   direct delivery edge is never lost to the work cap, while the overall 10-path limit still
+   holds; when more than 10 direct sources point at the target, the retained paths are the 10
+   lexicographically smallest source keys and `detail` SHALL disclose the omitted direct sources
+   ("showing first 10 of at least N direct paths"). If fewer than 10 direct paths are retained,
+   remaining paths are enumerated in deterministic order (roots by `installationKey` asc, edges
+   by target key asc) under a hard work cap of 10,000 visited path prefixes per target; it SHALL
+   NOT compute an exact total, which can be factorial on dense graphs. When more than 10 paths
+   exist, or the work cap is reached,
    `detail` SHALL state a lower bound ("showing first 10 of at least N paths"; "enumeration
    stopped at the cap, at least N paths") instead of an exact count. The path SHALL be in the
    finding itself so the chain stays visible when intermediate extensions are filtered out by
@@ -137,6 +140,8 @@ transitive delivery paths across the installed set.
   total (R4, Failure 9).
 - A direct edge to the target is retained even when an earlier sorted branch exhausts the
   10,000-prefix cap before DFS reaches it (R4).
+- With 11 direct sources into one target, the finding lists the 10 smallest source
+  `installationKey`s and discloses that at least one direct source was omitted (R4).
 - Findings are sorted deterministically across runs (R9).
 
 ## Design
@@ -169,13 +174,15 @@ edge resolves only against installations under the source installation's `rootPa
 source editor can only load its own extensions directory), to that version's installation
 (smallest `installationKey` on a tie), else keeps the raw string with `resolved: false`.
 
-**Delivery-path enumeration:** for each target, first add every direct resolved edge into the
-target as a one-hop path (sources sorted by `installationKey`), then DFS from every resolved
-root in `installationKey` order over resolved edges, visiting simple paths in sorted-neighbor
-order, keeping the first 10 distinct paths that end at the target and counting every visited
-prefix against a 10,000 cap per target. A `truncated` flag (more than 10 paths found or the cap
-hit) switches the `detail` wording to a lower bound (`at least N`) and adds the Failure 9
-diagnostic; retained paths are sorted lexicographically before formatting.
+**Delivery-path enumeration:** for each target, first add direct resolved edges into the
+target as one-hop paths (sources sorted by `installationKey`), retaining at most 10; if more
+than 10 direct sources exist, the retained 10 are kept, the omitted direct-source count is
+disclosed, and no DFS is needed. Otherwise DFS from every resolved root in `installationKey`
+order over resolved edges, visiting simple paths in sorted-neighbor order, keeping the first 10
+distinct paths that end at the target and counting every visited prefix against a 10,000 cap
+per target. A `truncated` flag (more than 10 paths found or the cap hit) switches the `detail`
+wording to a lower bound (`at least N`) and adds the Failure 9 diagnostic; retained paths are
+sorted lexicographically before formatting.
 
 **Cycle enumeration:** Johnson's algorithm over the simple directed graph (nodes =
 `installationKey`), bounded at 200 cycles per graph; nodes and each node's neighbor list are
@@ -212,6 +219,7 @@ attached to every member installation.
 - `transitiveDependencyNamesFullPath` (R4)
 - `transitiveDependencyPathsBoundedAndDeterministic` (R4, Failure 9)
 - `directDeliveryEdgeSurvivesPrefixCap` (R4)
+- `moreThanTenDirectSourcesCappedAndDisclosed` (R4)
 - `customRootsAreIsolatedForDependencyResolution` (R3, Failure 8)
 - `unresolvedPackIsNotAFinding` (R5)
 - `malformedDependencyIdYieldsDiagnostic` (Failure 2)
@@ -227,8 +235,9 @@ attached to every member installation.
   mistakenly emitting `MISSING_DEPENDENCY` (R5); `TRANSITIVE_DEPENDENCY` naming only the direct
   parent instead of the full path (R4); delivery-path walk without the work cap or reporting
   an exact count after truncation (R4, Failure 9); direct-edge seeding dropped so a direct
-  delivery edge is lost when the prefix cap hits (R4); unsorted node/neighbor iteration before
-  the cycle cap so which cycles survive the cap changes (R6).
+  delivery edge is lost when the prefix cap hits (R4); retaining more than 10 direct paths or
+  silently dropping direct sources beyond 10 without disclosure (R4); unsorted node/neighbor
+  iteration before the cycle cap so which cycles survive the cap changes (R6).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

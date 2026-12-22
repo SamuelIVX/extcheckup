@@ -41,13 +41,17 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
    and SHALL honor the caps in `ScanOptions`.
 2. WHEN a file is larger than `maxFileBytes`, THE SYSTEM SHALL skip it, increment `filesSkipped`,
    set `truncated: true`, record a `warn` diagnostic naming the path, and continue.
-3. WHEN enumeration reaches `maxFilesPerExtension`, THE SYSTEM SHALL stop walking immediately
-   (it SHALL NOT continue enumerating solely to count remaining candidates), keep the first
-   `maxFilesPerExtension` candidates (sorted lexicographically), add any further entries
-   observed but not collected to `filesSkipped`, set `filesSkippedLowerBound: true`, set
-   `truncated: true`, record a `warn` diagnostic naming the cap, and then **scan the collected
-   candidates** before returning (a collected candidate is never dropped unscanned because of
-   the count cap; it may still be skipped for bytes or time). WHEN reading would exceed
+3. WHEN `ext.mainEntry` is non-null, THE SYSTEM SHALL include it first as a candidate, counting
+   toward `maxFilesPerExtension` (a JS `mainEntry` already in the enumerated set is the same
+   candidate, not a duplicate). WHEN selection reaches `maxFilesPerExtension`, THE SYSTEM SHALL
+   stop walking immediately (it SHALL NOT continue enumerating solely to count remaining
+   candidates), keep the mainEntry plus the lexicographically first remaining candidates up to
+   the cap, add any further entries observed but not collected to `filesSkipped`, set
+   `filesSkippedLowerBound: true`, set `truncated: true`, record a `warn` diagnostic naming the
+   cap, and then **scan the collected candidates** before returning (a collected candidate is
+   never dropped unscanned because of the count cap; it may still be skipped for bytes, time,
+   or unreadability under the normal skip rules, with `mainEntry` skipped only for those
+   reasons and any such skip reported in stats/diagnostics). WHEN reading would exceed
    `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop reading at the cap, add the exact number
    of candidates left unscanned (the candidate list is already complete) to `filesSkipped`, set
    `truncated: true`, record a `warn` diagnostic, and return the findings gathered so far.
@@ -93,8 +97,11 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
     `filesRead: 0` without error.
 11. WHEN scanning, THE SYSTEM SHALL NOT invoke `require`, `import`, `eval`, `new Function`,
     or any `child_process` method on scanned content.
-12. WHEN the same extension is scanned twice with the same options, THE SYSTEM SHALL return
-    identical findings and stats.
+12. WHEN the same extension is scanned twice with the same options and neither scan hits the
+    time budget (`timedOut: false`), THE SYSTEM SHALL return identical findings and stats. A
+    timed-out scan returns the partial findings reached before the deadline, so its findings
+    and stats are not guaranteed identical across runs (scoring of any fixed finding set stays
+    deterministic per 06).
 13. WHEN scanning decoded text, THE SYSTEM SHALL emit `INVISIBLE_UNICODE` (high) when any of:
     tag characters `U+E0000–U+E007F` are present; a run of ≥ 4 variation selectors
     (`U+FE00–U+FE0F` or `U+E0100–U+E01EF`) occurs; or zero-width characters (`U+200B`, `U+200C`,
@@ -120,7 +127,8 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
    (e.g. `👨‍👩‍👧`, which contains multiple `U+200D`), THE SYSTEM SHALL NOT emit `INVISIBLE_UNICODE`;
    it SHALL emit only for the patterns in R13.
 8. WHEN `ext.mainEntry` is non-null, THE SYSTEM SHALL include it in the enumerated set even if
-   its extension is unusual (e.g. `.ts` compiled path), and SHALL scan it as text if not JS.
+   its extension is unusual (e.g. `.ts` compiled path), give it selection priority under
+   `maxFilesPerExtension` (R3), and SHALL scan it as text if not JS.
 9. WHEN a directory entry is unreadable (`EACCES`), THE SYSTEM SHALL record a `warn` diagnostic
    and continue.
 
@@ -142,7 +150,8 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 - A whitespace-only file increments `filesRead`/`bytesRead` and produces no findings (Failure 2).
 - A symlinked file outside the root is skipped (R5).
 - A spy on `child_process`, `eval`, and `new Function` is never called during a scan (R11).
-- Two runs return deep-equal findings and stats (R12).
+- Two completed (non-timed-out) runs return deep-equal findings and stats (R12); timed-out
+  partial results are explicitly exempt from deep-equality.
 - Evidence longer than 120 chars is truncated and a 500-char base64 literal appears as
   `[redacted]` (R9).
 - A short `sk_live_` key and a credential-assignment line never appear in evidence; the latter
@@ -282,6 +291,7 @@ results). The hard bound for a single uninterruptible parse is the worker termin
 - `evalLiteralContentsNeverInEvidence` (R9, TM-06)
 - `textFallbackLiteralContentsNeverInEvidence` (R9: unparseable `eval("rosebud7"); @`)
 - `fileCountCapScansCollectedCandidates` (R3: `maxFilesPerExtension: 1`)
+- `mainEntryPriorityUnderFileCap` (R3, Failure 8: `maxFilesPerExtension: 1`, `a.js` + `z.ts`)
 - `deterministicAcrossRuns` (R12)
 - High-risk mutants to kill (plus: sanitizer dropping the prefix check for short keys, and the
   deadline check moved outside the AST walk): containment check using `includes(root)` instead of prefix +
@@ -289,7 +299,8 @@ results). The hard bound for a single uninterruptible parse is the worker termin
   recursion on cyclic AST nodes); `evidence` truncation at 120 vs 121; variation-selector run
   threshold `>= 4` vs `>= 3`; ZWJ exemption disabled (flags family emoji); AST evidence keeping
   literal text instead of `…` (R9); text-fallback evidence keeping literal text instead of `…`
-  (R9); returning after the count cap without scanning collected candidates (R3).
+  (R9); returning after the count cap without scanning collected candidates (R3); dropping a
+  non-JS `mainEntry` when the count cap is reached (R3, Failure 8).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.
