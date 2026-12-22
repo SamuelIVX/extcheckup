@@ -1,0 +1,106 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Refuse non-tag ref
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "ERROR: publish.yml only runs from v* tags." >&2
+            exit 1
+          fi
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [[ "${TAG_VERSION}" != "${PKG_VERSION}" ]]; then
+            echo "ERROR: tag version (${TAG_VERSION}) != package.json version (${PKG_VERSION})." >&2
+            exit 1
+          fi
+          echo "VSIX_PATH=extcheckup-${TAG_VERSION}.vsix" >> "${GITHUB_ENV}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Check for existing GitHub Release (resume support)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "RELEASE_EXISTS=true" >> "${GITHUB_ENV}"
+            gh release download "${GITHUB_REF_NAME}" --pattern "${VSIX_PATH}" --clobber
+          else
+            echo "RELEASE_EXISTS=false" >> "${GITHUB_ENV}"
+          fi
+      - name: Package VSIX once
+        if: env.RELEASE_EXISTS != 'true'
+        run: npx vsce package --no-dependencies -o "${VSIX_PATH}"
+      - name: Self-scan packaged VSIX
+        if: env.RELEASE_EXISTS != 'true'
+        run: npm run self-scan -- --vsix "${VSIX_PATH}"
+      - name: Generate SHA-256 and per-file hash manifest
+        if: env.RELEASE_EXISTS != 'true'
+        run: |
+          sha256sum "${VSIX_PATH}" > "${VSIX_PATH}.sha256"
+          mkdir -p /tmp/extcheckup-manifest
+          unzip -q "${VSIX_PATH}" -d /tmp/extcheckup-manifest
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const crypto = require('node:crypto');
+            const root = '/tmp/extcheckup-manifest';
+            const out = {};
+            const walk = (d) => {
+              for (const e of fs.readdirSync(d).sort()) {
+                const full = path.join(d, e);
+                const st = fs.statSync(full);
+                if (st.isDirectory()) walk(full);
+                else if (st.isFile()) {
+                  const rel = path.relative(root, full).replaceAll('\\\\', '/');
+                  out[rel] = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+                }
+              }
+            };
+            walk(root);
+            fs.writeFileSync('release-manifest.json', JSON.stringify(out, null, 2) + '\n');
+          "
+      - name: Attest build provenance
+        if: env.RELEASE_EXISTS != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.VSIX_PATH }}
+      - name: Create GitHub Release
+        if: env.RELEASE_EXISTS != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "${VSIX_PATH}" \
+            "${VSIX_PATH}.sha256" \
+            release-manifest.json \
+            self-scan-report.md \
+            self-scan-report.json \
+            --generate-notes
+      - name: Publish attested VSIX via Marketplace Trusted Publishing (OIDC)
+        run: npx vsce publish --oidc --packagePath "${VSIX_PATH}"

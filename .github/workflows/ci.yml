@@ -26,3 +26,15 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - run: npm run package
+      - name: Self-scan packaged VSIX
+        run: |
+          VSIX="$(ls extcheckup-*.vsix | head -n 1)"
+          npm run self-scan -- --vsix "${VSIX}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extcheckup-build-artifacts
+          path: |
+            *.vsix
+            self-scan-report.md
+            self-scan-report.json

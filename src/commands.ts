@@ -11,10 +11,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { readConfig } from './config';
+import { log, showLogs } from './log';
 import { renderReportJson, renderReportMarkdown } from './report';
-import { runScan } from './scan';
-import type { ThreatIntelAdapter } from './threat';
-import { createIsMaliciousAdapter } from './threat/ismalicious';
+import { runScanInWorker } from './scanRunner';
+import type { SerializedScanOptions } from './scanWorker';
 import type { ScanDiagnostic, ScanReport } from './types';
 import { TOOL_VERSION } from './version';
 import { showReportPanel } from './webview/panel';
@@ -244,34 +244,25 @@ export function writeReportAtomic(targetDir: string, filename: string, contents:
 
 /**
  * Handler for `extCheckup.scan`.
+ *
+ * Executes the scan across isolated worker threads with progress reporting and
+ * cancellation support, degrading cleanly to a local scan if secret storage
+ * is unavailable.
  */
 export async function scanHandler(context: vscode.ExtensionContext): Promise<void> {
   const { config, diagnostics: configDiagnostics } = readConfig(readWorkspaceRawConfig());
   const extraDiagnostics: ScanDiagnostic[] = [...configDiagnostics];
 
-  let threatIntel:
-    | {
-        readonly adapters: readonly ThreatIntelAdapter[];
-        readonly metadataAdapter: null;
-        readonly cacheDir: string;
-        readonly cacheKey: Buffer;
-      }
-    | undefined;
-
+  let threatIntel: SerializedScanOptions['threatIntel'];
   if (config.threatIntelEnabled) {
     try {
       const cacheKey = await getOrCreateCacheKey(context);
-      const adapters: ThreatIntelAdapter[] = [];
       const apiKey = await context.secrets.get(ISMALICIOUS_API_KEY_SECRET);
       const apiSecret = await context.secrets.get(ISMALICIOUS_API_SECRET_SECRET);
-      if (apiKey && apiSecret) {
-        adapters.push(createIsMaliciousAdapter({ apiKey, apiSecret, timeoutMs: config.timeoutMs }));
-      }
       threatIntel = {
-        adapters,
-        metadataAdapter: null,
         cacheDir: context.globalStorageUri.fsPath,
-        cacheKey,
+        cacheKeyBase64: cacheKey.toString('base64'),
+        ...(apiKey && apiSecret ? { isMalicious: { apiKey, apiSecret } } : {}),
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -279,14 +270,56 @@ export async function scanHandler(context: vscode.ExtensionContext): Promise<voi
         level: 'warn',
         message: `Threat-intel enrichment unavailable (secret storage error); running local scan only: ${message}`,
       });
+      log('warn', `SecretStorage unavailable for threat intel: ${message}`);
     }
   }
 
-  const rawReport = await runScan({
+  const options: SerializedScanOptions = {
     config,
-    toolVersion: TOOL_VERSION,
     threatIntel,
-  });
+    nowIso: new Date().toISOString(),
+    toolVersion: TOOL_VERSION,
+  };
+
+  let rawReport: ScanReport;
+  try {
+    rawReport = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'ExtCheckup: Scanning installed extensions',
+        cancellable: true,
+      },
+      async (progress, token) => {
+        let lastDone = 0;
+        return runScanInWorker({
+          options,
+          token,
+          onProgress: (done, total) => {
+            const delta = done - lastDone;
+            lastDone = done;
+            const increment = total > 0 ? (delta / total) * 100 : 0;
+            progress.report({ message: `${done}/${total}`, increment });
+          },
+        });
+      },
+    );
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      await vscode.window.showInformationMessage('ExtCheckup: scan cancelled.');
+      log('info', 'Scan cancelled by user.');
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    log('error', `Scan failed: ${message}`);
+    const choice = await vscode.window.showErrorMessage(
+      `ExtCheckup: Scan failed: ${message}`,
+      'Show Logs',
+    );
+    if (choice === 'Show Logs') {
+      showLogs();
+    }
+    return;
+  }
 
   const report: ScanReport =
     extraDiagnostics.length > 0
@@ -294,7 +327,18 @@ export async function scanHandler(context: vscode.ExtensionContext): Promise<voi
       : rawReport;
 
   await context.workspaceState.update(LAST_REPORT_KEY, report);
+  log(
+    'info',
+    `Scan completed: ${report.discovered} discovered, ${report.extensions.length} reported.`,
+  );
   await showReportHandler(context);
+}
+
+/**
+ * Handler for `extCheckup.showLogs`.
+ */
+export async function showLogsHandler(_context: vscode.ExtensionContext): Promise<void> {
+  showLogs();
 }
 
 /**

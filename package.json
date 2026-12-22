@@ -9,12 +9,25 @@
     "type": "git",
     "url": "https://github.com/SamuelIVX/extcheckup"
   },
+  "bugs": {
+    "url": "https://github.com/SamuelIVX/extcheckup/issues"
+  },
+  "homepage": "https://github.com/SamuelIVX/extcheckup#readme",
+  "icon": "icon.png",
+  "keywords": [
+    "security",
+    "audit",
+    "supply-chain",
+    "extensions",
+    "offline",
+    "static-analysis"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Other",
-    "Linters"
+    "Linters",
+    "Other"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -41,6 +54,10 @@
       {
         "command": "extCheckup.exportReport",
         "title": "ExtCheckup: Export Report"
+      },
+      {
+        "command": "extCheckup.showLogs",
+        "title": "ExtCheckup: Show Logs"
       }
     ],
     "configuration": {
@@ -121,11 +138,14 @@
     }
   },
   "scripts": {
-    "build": "tsup src/extension.ts --format cjs --external vscode --out-dir dist",
+    "build": "tsup src/extension.ts src/scanWorker.ts --format cjs --external vscode --out-dir dist",
     "typecheck": "tsc --noEmit",
     "lint": "biome check src",
+    "pretest": "npm run build",
     "test": "vitest run",
-    "package": "vsce package",
+    "self-scan": "tsup scripts/self-scan.ts --format cjs --external vscode --out-dir .tmp-scripts && node .tmp-scripts/self-scan.js",
+    "verify-release": "tsup scripts/verify-release.ts --format cjs --external vscode --out-dir .tmp-scripts && node .tmp-scripts/verify-release.js",
+    "package": "vsce package --no-dependencies",
     "vscode:prepublish": "npm run build"
   },
   "devDependencies": {

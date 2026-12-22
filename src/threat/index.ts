@@ -70,6 +70,8 @@ export interface EnrichOptions {
   readonly cacheKey: Buffer;
   readonly now?: () => Date;
   readonly fetchImpl?: typeof fetch;
+  /** Skip the default public blocklist fetch (used only by offline fixture tests). */
+  readonly skipDefaultBlocklist?: boolean;
 }
 
 export interface EnrichPartial {
@@ -365,7 +367,7 @@ export async function enrichExtensions(
 
   const telemetry: AdapterTelemetry = { requests, diagnostics, onAttempt: emitPartial };
   const feedTasks: readonly (() => Promise<void>)[] = [
-    runBlocklistTask,
+    ...(options.skipDefaultBlocklist ? [] : [runBlocklistTask]),
     ...adapters.map((adapter) => async (): Promise<void> => {
       if (options.signal?.aborted) {
         for (const [key, id] of uniqueEntries) {

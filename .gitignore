@@ -1,5 +1,8 @@
 node_modules/
 dist/
+.tmp-scripts/
+self-scan-report.*
+release-manifest.json
 *.vsix
 coverage/
 .vscode-test/
