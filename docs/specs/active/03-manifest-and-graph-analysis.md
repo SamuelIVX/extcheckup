@@ -76,8 +76,10 @@ transitive delivery paths across the installed set.
    `DEPENDENCY_CYCLE` (low) once per canonical cycle on each member installation, with the
    canonical cycle path in `detail`, and SHALL terminate. Enumeration SHALL use a bounded
    algorithm (Johnson's) with a hard cap of 200 cycles per graph; when the cap is hit, it SHALL
-   emit an `info` diagnostic and stop enumerating. Canonical form: rotate the cycle so the
-   lexicographically smallest `installationKey` is first (direction preserved).
+   emit an `info` diagnostic and stop enumerating. Node order and each node's neighbor order
+   SHALL be ascending by `installationKey` before enumeration, so the search and the first 200
+   cycles it reports are deterministic. Canonical form: rotate the cycle so the lexicographically
+   smallest `installationKey` is first (direction preserved).
 7. WHEN `buildDependencyGraph` receives an empty list, THE SYSTEM SHALL return an empty graph
    and no findings.
 8. WHEN the same `publisher.name` is installed at multiple versions under one `rootPath`, THE
@@ -126,7 +128,8 @@ transitive delivery paths across the installed set.
   `extensionPack` does not (R5).
 - A→B→A yields `DEPENDENCY_CYCLE` on both and terminates (R6).
 - The shared-path graph A→B→D→A, A→C→D→A yields both cycles (R6, Failure 4a).
-- A dense cyclic graph stops at the 200-cycle cap with an `info` diagnostic (R6).
+- A dense cyclic graph stops at the 200-cycle cap with an `info` diagnostic, reporting the
+  exact first 200 cycles found under the sorted node/neighbor ordering (R6).
 - Empty input yields an empty graph and empty findings map (R7).
 - Two installed versions of B resolve edges only to the higher version (R8).
 - A dense graph whose simple-path count would be huge terminates within the 10,000-prefix cap,
@@ -175,10 +178,12 @@ hit) switches the `detail` wording to a lower bound (`at least N`) and adds the 
 diagnostic; retained paths are sorted lexicographically before formatting.
 
 **Cycle enumeration:** Johnson's algorithm over the simple directed graph (nodes =
-`installationKey`), bounded at 200 cycles per graph; report each simple cycle once
-(canonicalize by rotating to the lexicographically smallest member so A→B→A and B→A→B are the
-same cycle). On the cap, emit an `info` diagnostic and stop. Each cycle is attached to every
-member installation.
+`installationKey`), bounded at 200 cycles per graph; nodes and each node's neighbor list are
+sorted ascending by `installationKey` before the search, and cycles are explored in that fixed
+order, so which 200 cycles are reported before the cap is deterministic. Report each simple
+cycle once (canonicalize by rotating to the lexicographically smallest member so A→B→A and
+B→A→B are the same cycle). On the cap, emit an `info` diagnostic and stop. Each cycle is
+attached to every member installation.
 
 **Finding codes owned here:** `ACTIVATION_BROAD`, `ACTIVATION_STARTUP`, `HAS_EXTENSION_PACK`,
 `HAS_EXTENSION_DEPENDENCIES`, `MISSING_REPOSITORY`, `SUSPICIOUS_VERSION`, `MANIFEST_INVALID`,
@@ -212,6 +217,7 @@ member installation.
 - `malformedDependencyIdYieldsDiagnostic` (Failure 2)
 - `cycleDetectedOncePerMemberAndTerminates` (R6, Failure 3–4)
 - `cycleCapYieldsInfoDiagnostic` (R6)
+- `cycleEnumerationFollowsSortedNodeAndNeighborOrder` (R6)
 - `emptyInputYieldsEmptyGraph` (R7)
 - `findingsSortedDeterministically` (R9)
 - High-risk mutants to kill (existing list, plus cycle cap off-by-one and edge resolution
@@ -221,7 +227,8 @@ member installation.
   mistakenly emitting `MISSING_DEPENDENCY` (R5); `TRANSITIVE_DEPENDENCY` naming only the direct
   parent instead of the full path (R4); delivery-path walk without the work cap or reporting
   an exact count after truncation (R4, Failure 9); direct-edge seeding dropped so a direct
-  delivery edge is lost when the prefix cap hits (R4).
+  delivery edge is lost when the prefix cap hits (R4); unsorted node/neighbor iteration before
+  the cycle cap so which cycles survive the cap changes (R6).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

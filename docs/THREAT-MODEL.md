@@ -23,7 +23,8 @@ threat-intel feeds, and writes a report.
 - **A5 — The webview.** Renders untrusted manifest strings; an injection here is XSS in the
   editor.
 - **A6 — The user's filesystem.** The scanner reads it; it must read *only* extension
-  directories and never write outside the extension's own `globalStorage`.
+  directories and profile `extensions.json` files, and never write outside the extension's own
+  `globalStorage`, the user-chosen export directory, and VS Code's `workspaceState`/`SecretStorage`.
 
 **Entry points / trust boundaries**
 - **TB1 — Extension bundles (untrusted → scanner).** `package.json`, JS, WASM, native binaries.

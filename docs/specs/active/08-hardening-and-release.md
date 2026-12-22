@@ -86,11 +86,13 @@ VSIX with a repeatable release checklist.
 14. WHEN a `v*` tag is pushed, THE SYSTEM SHALL run the **only** publish workflow, in a protected
     GitHub Environment with a required reviewer, with `permissions: contents: write`,
     `id-token: write`, `attestations: write`. It SHALL verify the tag matches `package.json`
-    version, build from the tag, create a GitHub Release carrying the VSIX + its SHA-256 + a
-    per-file hash manifest + the self-scan report, attach SLSA build provenance via
-    `actions/attest-build-provenance`, and only then run `vsce publish --oidc` authenticated by
-    Marketplace Trusted Publishing (a policy pinned to the repo, workflow `publish.yml`, and
-    environment `release` — no stored PAT). An OIDC token-exchange failure SHALL fail the job
+    version, build from the tag, package the VSIX once, create a GitHub Release carrying that
+    VSIX + its SHA-256 + a per-file hash manifest + the self-scan report, attach SLSA build
+    provenance to that same VSIX via `actions/attest-build-provenance`, and only then run
+    `vsce publish --oidc --packagePath <attested.vsix>` on the already-attested archive
+    (never re-package at publish time), authenticated by Marketplace Trusted Publishing (a
+    policy pinned to the repo, workflow `publish.yml`, and environment `release` — no stored
+    PAT). An OIDC token-exchange failure SHALL fail the job
     before any Marketplace mutation; a non-tag ref SHALL be refused. No human publishes from a
     laptop.
 15. WHEN a release is cut, THE SYSTEM SHALL follow `docs/RELEASE.md`: 2FA on the Marketplace
@@ -206,7 +208,8 @@ VSIX with a repeatable release checklist.
 - `npm run self-scan` passes in CI and its report shows `networkRequests: []` (R18).
 - `npm run verify-release` passes on the published VSIX and fails on a modified, missing, or
   extra file (R19).
-- The publish workflow refuses non-tag refs and lacks any laptop-publish path (R14, Failure 10).
+- The publish workflow refuses non-tag refs, lacks any laptop-publish path, and publishes the
+  exact attested VSIX via `--packagePath` (R14, Failure 10).
 - README contains the capabilities table and verification steps (R20).
 
 ## Design
@@ -299,9 +302,10 @@ markup. Findings triaged per `Github/git-and-pr-workflows.md` §4.1; valid ones 
   attestations: write }`; check tag == `package.json` version; `npm ci && npm run build &&
   npm run self-scan`; `vsce package`; `actions/attest-build-provenance` on the VSIX; create
   GitHub Release with VSIX + SHA-256 + `release-manifest.json` (per-file hashes) + self-scan
-  report; `vsce publish --oidc` via Marketplace Trusted Publishing (policy: repo owner, repo,
-  workflow `publish.yml`, environment `release`; the 15-minute credential is exchanged once per
-  run; fail clearly on token-exchange error, no PAT fallback). A non-tag ref never reaches this
+  report; `vsce publish --oidc --packagePath <attested.vsix>` via Marketplace Trusted
+  Publishing (policy: repo owner, repo, workflow `publish.yml`, environment `release`; the
+  15-minute credential is exchanged once per run; fail clearly on token-exchange error, no PAT
+  fallback) — the single packaged VSIX that was attested and released is the one published. A non-tag ref never reaches this
   workflow.
 - `scripts/self-scan.ts`: imports `runScan` from `src/scan.ts`, scans the built extension, writes
   `self-scan-report.{md,json}`, enforces the R18 budget. Dev-only — not in the VSIX.
@@ -369,6 +373,7 @@ gates except the 10 s oracle bound.
 - `verifyReleaseDetectsModifiedBundle` (R19)
 - `verifyReleaseDetectsExtraOrMissingFile` (R19, Failure 13)
 - `publishWorkflowRequiresTagAndEnvironment` (R14, Failure 10)
+- `publishWorkflowPublishesAttestedPackagePath` (R14)
 - `readmeContainsCapabilitiesAndVerification` (R20)
 - High-risk mutants to kill: self-scan budget check off-by-one or skipped (R18); verify-release
   comparing only the archive hash or skipping a file (R19); verify-release checking an allowlist
@@ -380,7 +385,8 @@ gates except the 10 s oracle bound.
   `timedOut: false` from the last snapshot or dropping its streamed diagnostics (Failure 2);
   enrichment sharing the prepare deadline so a slow feed discards local results (R2); forcing
   `timedOut: true` on a worker crash (Failure 1); discarding settled enrichment verdicts or
-  request records on deadline/crash (Failure 2).
+  request records on deadline/crash (Failure 2); publish workflow re-packaging instead of
+  publishing the attested `--packagePath` archive (R14).
 
 ## Constraints
 - Dependencies: all of `01`–`07`. This is the final gate.

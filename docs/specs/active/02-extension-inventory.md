@@ -41,11 +41,14 @@ manifest normalization; every later analysis phase consumes its output.
 3. WHEN a root exists but cannot be read (`EACCES`/`EPERM`), THE SYSTEM SHALL record a `warn`
    diagnostic naming the path and continue.
 4. WHEN a root contains a parseable `extensions.json` state file, THE SYSTEM SHALL use it as the
-   authoritative installed list for that root (id, version, location path) — and SHALL NOT treat
+   authoritative installed list for that root (id, version, location) — and SHALL NOT treat
    it as the complete list for the fork: non-default profiles keep their own `extensions.json`
    under `<userDataDir>/profiles/<location>/extensions.json` and may reference extensions the
    default file does not. The system SHALL union the default file with every profile file for
-   that fork and dedupe by `installationKey` (install path).
+   that fork and dedupe by `installationKey` (install path). Each entry's `location` SHALL be
+   accepted as `{ path }`, `{ relativeLocation }` (resolved against the extensions root), or a
+   string path (absolute, else resolved against the extensions root); R8 containment applies
+   after resolution.
 5. WHEN `extensions.json` is absent or unparseable, THE SYSTEM SHALL fall back to scanning
    immediate subdirectories whose name matches `publisher.name-<semver>`.
 6. WHEN a candidate extension's `package.json` is missing, unparseable, or lacks a non-empty
@@ -101,6 +104,9 @@ manifest normalization; every later analysis phase consumes its output.
    `installationKey`, not per id.
 7. WHEN `extensions.json` lists a path that no longer exists, THE SYSTEM SHALL skip that entry
    with a `warn` diagnostic and continue with the remaining entries.
+8. WHEN an `extensions.json` entry has no usable location (missing or non-string `path`,
+   `relativeLocation`, or string `location`), THE SYSTEM SHALL skip that entry with a `warn`
+   diagnostic rather than rejecting the whole file.
 
 ## Acceptance Criteria
 - A temp home with `vscode`, `cursor`, and `vscode-oss` roots yields extensions from all three,
@@ -110,6 +116,10 @@ manifest normalization; every later analysis phase consumes its output.
   roots' extensions (R3).
 - With a valid `extensions.json`, exactly its listed extensions are returned even if extra
   folders exist on disk (R4).
+- State-file entries using `location.relativeLocation` or a string `location` resolve against
+  the extensions root and are discovered; an entry with no usable location is skipped with a
+  `warn` diagnostic; an entry whose resolved location escapes the root is skipped (R4, R8,
+  Failure 8).
 - A profile-only extension listed in `profiles/<id>/extensions.json` but absent from the
   default file is discovered (R4, R13).
 - The same `publisher.name@version` installed under two forks yields two entries with distinct
@@ -183,9 +193,11 @@ anchored on a leading `major.minor.patch` so a `-` inside the name (e.g.
 `ms-vscode.cpptools-1.2.3`) is not mis-split. Manifest wins on disagreement (Failure 4).
 
 **`extensions.json` handling** (`src/inventory/extensions-json.ts`): the state file is an array
-of `{ identifier: { id }, version, location: { path }, metadata?: { ... } }`. [assumed] exact
-shape; parse defensively, validate each element, and fall back to directory scanning on any
-structural error. [verified] the file exists at the extensions root in recent VS Code builds;
+of `{ identifier: { id }, version, location: { path } | { relativeLocation } | string,
+metadata?: { ... } }`. [assumed] exact shape; parse defensively, resolve `relativeLocation` or a
+relative string `location` against the extensions root (absolute paths are used as-is), apply
+R8 containment to the resolved directory, validate each element, and fall back to directory
+scanning on any structural error. [verified] the file exists at the extensions root in recent VS Code builds;
 shape is [assumed].
 
 **Containment** (`src/inventory/manifest.ts`): `const root = await realpath(rootPath)`; for each
@@ -217,6 +229,7 @@ root`.
 - `missingRootIsRecordedNotErrored` (R2)
 - `unreadableRootWarnsAndContinues` (R3)
 - `extensionsJsonIsAuthoritativeWhenPresent` (R4)
+- `stateFileLocationFormsResolved` (R4, Failure 8)
 - `fallsBackToDirectoryScanWithoutExtensionsJson` (R5)
 - `malformedManifestSkippedWithErrorDiagnostic` (R6)
 - `multipleVersionsKeepHighestInFallbackAndWarn` (R7)
@@ -235,7 +248,8 @@ root`.
 - High-risk mutants to kill: `startsWith(root)` without the separator guard (would accept
   `/root-evil`); `<` vs `<=` in semver comparison (R7); swallowing the `EACCES` instead of
   recording it (R3); containment checked on the extension directory but not on `package.json`
-  (R8).
+  (R8); rejecting the whole state file or skipping entries when `location.relativeLocation` or
+  a string `location` is present (R4).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`.
