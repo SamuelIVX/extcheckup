@@ -125,7 +125,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check src",
     "test": "vitest run",
-    "package": "vsce package"
+    "package": "vsce package",
+    "vscode:prepublish": "npm run build"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",

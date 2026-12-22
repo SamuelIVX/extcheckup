@@ -25,6 +25,7 @@ interface ManifestShape {
     readonly untrustedWorkspaces?: { readonly supported?: boolean };
     readonly virtualWorkspaces?: { readonly supported?: boolean };
   };
+  readonly scripts?: Record<string, string>;
   readonly contributes?: {
     readonly commands?: readonly { readonly command: string }[];
     readonly configuration?: {
@@ -82,6 +83,7 @@ describe('Spec 01 — package.json manifest', () => {
   it('toolVersionMatchesManifestVersion', () => {
     const manifest = loadManifest();
     expect(TOOL_VERSION).toBe(manifest.version);
+    expect(manifest.scripts?.['vscode:prepublish']).toBe('npm run build');
   });
 });
 

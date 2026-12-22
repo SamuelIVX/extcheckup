@@ -1,0 +1,628 @@
+/**
+ * Contract tests for Spec 02: cross-fork extension discovery, state-file
+ * parsing, path containment, semver ordering, and profile unioning.
+ */
+
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { extensionKey } from '../types';
+import { discoverExtensions } from './index';
+import { isInside } from './manifest';
+import { compareVersions, parseDirNameCandidates } from './package-info';
+import { defaultRoots, profileStateDirs } from './roots';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = 'extcheckup-inv-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeExt(
+  root: string,
+  dirName: string,
+  manifest: Record<string, unknown>,
+  extraFiles: Record<string, string> = {},
+): string {
+  const extDir = join(root, dirName);
+  mkdirSync(extDir, { recursive: true });
+  writeFileSync(join(extDir, 'package.json'), JSON.stringify(manifest), 'utf8');
+  for (const [rel, content] of Object.entries(extraFiles)) {
+    const full = join(extDir, rel);
+    mkdirSync(resolve(full, '..'), { recursive: true });
+    writeFileSync(full, content, 'utf8');
+  }
+  return extDir;
+}
+
+function profileBaseForPlatform(home: string, appName: string): string {
+  if (process.platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', appName, 'User', 'profiles');
+  }
+  if (process.platform === 'win32') {
+    return join(home, 'AppData', 'Roaming', appName, 'User', 'profiles');
+  }
+  return join(home, '.config', appName, 'User', 'profiles');
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (!dir) continue;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup failures (e.g. restored chmod handled inline in tests).
+    }
+  }
+});
+
+describe('Spec 02 — roots & pure helpers', () => {
+  it('defaultRootsHandlesEmptyHomeAndEnvOverride', () => {
+    expect(defaultRoots('', {})).toEqual([]);
+    const withEnv = defaultRoots('', { VSCODE_EXTENSIONS: '/custom/ext' });
+    expect(withEnv).toEqual([{ path: resolve('/custom/ext'), fork: 'custom' }]);
+
+    const withTrailingSep = defaultRoots('/tmp/fakehome/', {});
+    expect(
+      withTrailingSep.some(
+        (r) => r.fork === 'vscode' && r.path.endsWith(join('.vscode', 'extensions')),
+      ),
+    ).toBe(true);
+    expect(withTrailingSep.filter((r) => r.fork === 'windsurf')).toHaveLength(2);
+  });
+
+  it('profileStateDirsBuildsPlatformPaths', () => {
+    const mac = profileStateDirs('/home/u', {}, 'darwin');
+    expect(
+      mac.some(
+        (d) =>
+          d.fork === 'vscode' &&
+          d.path.includes(join('Library', 'Application Support', 'Code', 'User', 'profiles')),
+      ),
+    ).toBe(true);
+
+    const linux = profileStateDirs('/home/u', { XDG_CONFIG_HOME: '/xdg' }, 'linux');
+    expect(
+      linux.some((d) => d.fork === 'cursor' && d.path === resolve('/xdg/Cursor/User/profiles')),
+    ).toBe(true);
+
+    const win = profileStateDirs('C:\\Users\\u', { APPDATA: '/appdata' }, 'win32');
+    expect(win.some((d) => d.fork === 'vscode-oss' && d.path.includes('VSCodium'))).toBe(true);
+
+    expect(profileStateDirs('', {}, 'linux')).toEqual([]);
+  });
+
+  it('filesystemRootContainmentAcceptsChildren', () => {
+    const fsRoot = resolve(sep);
+    const root = resolve(fsRoot, 'tmp', 'root');
+    expect(isInside(fsRoot, join(fsRoot, 'child'))).toBe(true);
+    expect(isInside(fsRoot, join(fsRoot, 'a', 'b'))).toBe(true);
+    expect(isInside(root, root)).toBe(true);
+    expect(isInside(root, join(root, 'ext'))).toBe(true);
+    expect(isInside(root, `${root}-evil`)).toBe(false);
+    expect(isInside(root, resolve(fsRoot, 'tmp', 'other'))).toBe(false);
+  });
+
+  it('prereleaseVersionOrderedBelowRelease', () => {
+    expect(compareVersions('1.0.0-beta.1', '1.0.0')).toBeLessThan(0);
+    expect(compareVersions('1.0.0', '1.0.0-beta.1')).toBeGreaterThan(0);
+    expect(compareVersions('1.0.0-alpha.1', '1.0.0-alpha.2')).toBeLessThan(0);
+    expect(compareVersions('1.0.0-1', '1.0.0-alpha')).toBeLessThan(0);
+    expect(compareVersions('2.0.0+local', '2.0.0')).toBe(0);
+    expect(compareVersions('1.2.3', '1.10.0')).toBeLessThan(0);
+    expect(compareVersions('1.0.0', 'custom')).toBeGreaterThan(0);
+    // Reject invalid semver (leading zero, empty prerelease id) so they fall back below valid semver.
+    expect(compareVersions('01.0.0', '1.0.0')).toBeLessThan(0);
+    expect(compareVersions('1.0.0-', '1.0.0')).toBeLessThan(0);
+    // Preserve precision past Number.MAX_SAFE_INTEGER.
+    expect(compareVersions('9007199254740992.0.0', '9007199254740993.0.0')).toBeLessThan(0);
+    expect(compareVersions('1.0.0-9007199254740992', '1.0.0-9007199254740993')).toBeLessThan(0);
+  });
+
+  it('parseDirNameCandidatesFindsMultipleSplitsForNumericPrerelease', () => {
+    const splits = parseDirNameCandidates('pub.demo-1.0.0-2.0.0');
+    expect(splits).toContainEqual({ publisher: 'pub', name: 'demo', version: '1.0.0-2.0.0' });
+    expect(splits).toContainEqual({ publisher: 'pub', name: 'demo-1.0.0', version: '2.0.0' });
+    expect(parseDirNameCandidates('ms-vscode.cpptools-1.2.3')).toEqual([
+      { publisher: 'ms-vscode', name: 'cpptools', version: '1.2.3' },
+    ]);
+    expect(parseDirNameCandidates('pub.demo-1.0.0garbage')).toEqual([]);
+    expect(parseDirNameCandidates('no-dot-here-1.0.0')).toEqual([]);
+  });
+});
+
+describe('Spec 02 — discoverExtensions', () => {
+  it('discoversAcrossVscodeCursorAndOssRoots', async () => {
+    const home = makeTempDir();
+    const vscodeRoot = join(home, '.vscode', 'extensions');
+    const cursorRoot = join(home, '.cursor', 'extensions');
+    const ossRoot = join(home, '.vscode-oss', 'extensions');
+
+    writeExt(vscodeRoot, 'pub.one-1.0.0', { publisher: 'pub', name: 'one', version: '1.0.0' });
+    writeExt(cursorRoot, 'pub.two-2.0.0', { publisher: 'pub', name: 'two', version: '2.0.0' });
+    writeExt(ossRoot, 'pub.three-3.0.0', { publisher: 'pub', name: 'three', version: '3.0.0' });
+
+    const result = await discoverExtensions({ homeDir: home, env: {} });
+    expect(result.extensions.map((e) => [e.fork, e.id.name])).toEqual([
+      ['vscode', 'one'],
+      ['vscode-oss', 'three'],
+      ['cursor', 'two'],
+    ]);
+  });
+
+  it('missingRootIsRecordedNotErrored', async () => {
+    const home = makeTempDir();
+    const result = await discoverExtensions({ homeDir: home, env: {} });
+    expect(result.extensions).toEqual([]);
+    expect(result.roots.every((r) => !r.exists && r.extensionCount === 0)).toBe(true);
+    expect(result.diagnostics.filter((d) => d.level === 'error')).toEqual([]);
+  });
+
+  it('unreadableRootWarnsAndContinues', async () => {
+    const home = makeTempDir();
+    const badRoot = join(home, '.vscode', 'extensions');
+    const goodRoot = join(home, '.cursor', 'extensions');
+    mkdirSync(badRoot, { recursive: true });
+    writeExt(goodRoot, 'pub.good-1.0.0', { publisher: 'pub', name: 'good', version: '1.0.0' });
+
+    // chmod 000 cannot revoke read permission on Windows, and root bypasses it on POSIX.
+    if (process.platform === 'win32' || process.getuid?.() === 0) {
+      return;
+    }
+
+    chmodSync(badRoot, 0o000);
+    try {
+      const result = await discoverExtensions({ homeDir: home, env: {} });
+      expect(result.extensions.map((e) => e.id.name)).toEqual(['good']);
+      expect(
+        result.diagnostics.some((d) => d.level === 'warn' && d.path?.includes('.vscode')),
+      ).toBe(true);
+    } finally {
+      chmodSync(badRoot, 0o755);
+    }
+  });
+
+  it('extensionsJsonIsAuthoritativeWhenPresent', async () => {
+    const root = makeTempDir();
+    const listedDir = writeExt(root, 'pub.listed-1.0.0', {
+      publisher: 'pub',
+      name: 'listed',
+      version: '1.0.0',
+    });
+    writeExt(root, 'pub.extra-1.0.0', {
+      publisher: 'pub',
+      name: 'extra',
+      version: '1.0.0',
+    });
+
+    writeFileSync(
+      join(root, 'extensions.json'),
+      JSON.stringify([
+        {
+          identifier: { id: 'pub.listed' },
+          version: '1.0.0',
+          location: { path: listedDir },
+        },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['listed']);
+  });
+
+  it('stateFileLocationFormsResolved', async () => {
+    const root = makeTempDir();
+    const absDir = writeExt(root, 'pub.abs-1.0.0', {
+      publisher: 'pub',
+      name: 'abs',
+      version: '1.0.0',
+    });
+    writeExt(root, 'pub.rel-1.0.0', {
+      publisher: 'pub',
+      name: 'rel',
+      version: '1.0.0',
+    });
+    writeExt(root, 'pub.str-1.0.0', {
+      publisher: 'pub',
+      name: 'str',
+      version: '1.0.0',
+    });
+
+    writeFileSync(
+      join(root, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.abs' }, version: '1.0.0', location: { path: absDir } },
+        {
+          identifier: { id: 'pub.rel' },
+          version: '1.0.0',
+          location: { relativeLocation: 'pub.rel-1.0.0' },
+        },
+        { identifier: { id: 'pub.str' }, version: '1.0.0', location: 'pub.str-1.0.0' },
+        { identifier: { id: 'pub.bad' }, version: '1.0.0', location: {} },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['abs', 'rel', 'str']);
+    expect(
+      result.diagnostics.some((d) => d.level === 'warn' && d.message.includes('pub.bad')),
+    ).toBe(true);
+  });
+
+  it('entryLevelRelativeLocationOverridesStaleLocationPath', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.moved-1.0.0', {
+      publisher: 'pub',
+      name: 'moved',
+      version: '1.0.0',
+    });
+
+    writeFileSync(
+      join(root, 'extensions.json'),
+      JSON.stringify([
+        {
+          identifier: { id: 'pub.moved' },
+          version: '1.0.0',
+          relativeLocation: 'pub.moved-1.0.0',
+          location: { scheme: 'file', path: '/stale/nonexistent/pub.moved-1.0.0' },
+        },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['moved']);
+    expect(result.diagnostics.filter((d) => d.level === 'warn')).toEqual([]);
+  });
+
+  it('malformedDefaultStateStillFallsBackWhenProfileStateIsValid', async () => {
+    const home = makeTempDir();
+    const vscodeRoot = join(home, '.vscode', 'extensions');
+    writeExt(vscodeRoot, 'pub.default-1.0.0', {
+      publisher: 'pub',
+      name: 'default',
+      version: '1.0.0',
+    });
+    const profExt = writeExt(vscodeRoot, 'pub.profile-1.0.0', {
+      publisher: 'pub',
+      name: 'profile',
+      version: '1.0.0',
+    });
+
+    writeFileSync(join(vscodeRoot, 'extensions.json'), '{not-valid-json', 'utf8');
+
+    const profileA = join(profileBaseForPlatform(home, 'Code'), 'prof-a');
+    mkdirSync(profileA, { recursive: true });
+    writeFileSync(
+      join(profileA, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.profile' }, version: '1.0.0', location: { path: profExt } },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({ homeDir: home, env: {} });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['default', 'profile']);
+    expect(
+      result.diagnostics.some((d) => d.level === 'warn' && d.path?.endsWith('extensions.json')),
+    ).toBe(true);
+  });
+
+  it('stateFileEntryErrorDoesNotTriggerDirectoryFallback', async () => {
+    const root = makeTempDir();
+    const validDir = writeExt(root, 'pub.valid-1.0.0', {
+      publisher: 'pub',
+      name: 'valid',
+      version: '1.0.0',
+    });
+    writeExt(root, 'pub.unlisted-1.0.0', {
+      publisher: 'pub',
+      name: 'unlisted',
+      version: '1.0.0',
+    });
+
+    writeFileSync(
+      join(root, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.broken' }, version: '1.0.0', location: null },
+        { identifier: { id: 'pub.valid' }, version: '1.0.0', location: { path: validDir } },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['valid']);
+    expect(
+      result.diagnostics.some((d) => d.level === 'warn' && d.message.includes('pub.broken')),
+    ).toBe(true);
+  });
+
+  it('numericPrereleaseDirNameDisambiguatedByManifest', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.demo-1.0.0-2.0.0', {
+      publisher: 'pub',
+      name: 'demo',
+      version: '1.0.0-2.0.0',
+    });
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions).toHaveLength(1);
+    expect(result.extensions[0]?.id).toEqual({
+      publisher: 'pub',
+      name: 'demo',
+      version: '1.0.0-2.0.0',
+    });
+    expect(result.diagnostics.filter((d) => d.level === 'warn')).toEqual([]);
+  });
+
+  it('fallsBackToDirectoryScanWithoutExtensionsJson', async () => {
+    const root = makeTempDir();
+    writeExt(
+      root,
+      'pub.alpha-1.2.3',
+      {
+        publisher: 'pub',
+        name: 'alpha',
+        version: '1.2.3',
+        main: './index.js',
+      },
+      { 'index.js': '// noop' },
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions).toHaveLength(1);
+    expect(result.extensions[0]?.mainEntry).toContain('index.js');
+  });
+
+  it('malformedManifestSkippedWithErrorDiagnostic', async () => {
+    const root = makeTempDir();
+    const badDir = join(root, 'pub.bad-1.0.0');
+    mkdirSync(badDir, { recursive: true });
+    writeFileSync(join(badDir, 'package.json'), '{ not json', 'utf8');
+
+    writeExt(root, 'pub.badtype-1.0.0', {
+      publisher: 42,
+      name: 'badtype',
+      version: '1.0.0',
+    });
+    writeExt(root, 'pub.ok-1.0.0', {
+      publisher: 'pub',
+      name: 'ok',
+      version: '1.0.0',
+    });
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['ok']);
+    expect(result.diagnostics.filter((d) => d.level === 'error')).toHaveLength(2);
+  });
+
+  it('multipleVersionsKeepHighestInFallbackAndWarn', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.dup-1.0.0-beta.1', {
+      publisher: 'pub',
+      name: 'dup',
+      version: '1.0.0-beta.1',
+    });
+    writeExt(root, 'pub.dup-1.0.0', {
+      publisher: 'pub',
+      name: 'dup',
+      version: '1.0.0',
+    });
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions).toHaveLength(1);
+    expect(result.extensions[0]?.id.version).toBe('1.0.0');
+    expect(
+      result.diagnostics.some((d) => d.level === 'warn' && d.message.includes('pub.dup')),
+    ).toBe(true);
+  });
+
+  it('profileStateKeepsMultipleVersionsAndProfileOnlyExtension', async () => {
+    const home = makeTempDir();
+    const vscodeRoot = join(home, '.vscode', 'extensions');
+    const v1 = writeExt(vscodeRoot, 'pub.pin-1.0.0', {
+      publisher: 'pub',
+      name: 'pin',
+      version: '1.0.0',
+    });
+    const v2 = writeExt(vscodeRoot, 'pub.pin-2.0.0', {
+      publisher: 'pub',
+      name: 'pin',
+      version: '2.0.0',
+    });
+    const profileOnly = writeExt(vscodeRoot, 'pub.only-1.0.0', {
+      publisher: 'pub',
+      name: 'only',
+      version: '1.0.0',
+    });
+
+    writeFileSync(
+      join(vscodeRoot, 'extensions.json'),
+      JSON.stringify([{ identifier: { id: 'pub.pin' }, version: '1.0.0', location: { path: v1 } }]),
+      'utf8',
+    );
+
+    const profileA = join(profileBaseForPlatform(home, 'Code'), 'prof-a');
+    mkdirSync(profileA, { recursive: true });
+    writeFileSync(
+      join(profileA, 'extensions.json'),
+      JSON.stringify([
+        { identifier: { id: 'pub.pin' }, version: '2.0.0', location: { path: v2 } },
+        { identifier: { id: 'pub.only' }, version: '1.0.0', location: { path: profileOnly } },
+      ]),
+      'utf8',
+    );
+
+    const profileBad = join(profileBaseForPlatform(home, 'Code'), 'prof-bad');
+    mkdirSync(profileBad, { recursive: true });
+    writeFileSync(join(profileBad, 'extensions.json'), '{broken', 'utf8');
+
+    const result = await discoverExtensions({ homeDir: home, env: {} });
+    expect(result.extensions.map((e) => `${e.id.name}@${e.id.version}`)).toEqual([
+      'only@1.0.0',
+      'pin@1.0.0',
+      'pin@2.0.0',
+    ]);
+    expect(result.diagnostics.some((d) => d.level === 'warn' && d.path?.includes('prof-bad'))).toBe(
+      true,
+    );
+  });
+
+  it('symlinkEscapingRootAndManifestAreSkipped', async () => {
+    const root = makeTempDir();
+    const outside = makeTempDir();
+    const outsideExt = writeExt(outside, 'pub.outside-1.0.0', {
+      publisher: 'pub',
+      name: 'outside',
+      version: '1.0.0',
+    });
+    symlinkSync(outsideExt, join(root, 'pub.outside-1.0.0'));
+
+    const sibling = writeExt(root, 'pub.sibling-1.0.0', {
+      publisher: 'pub',
+      name: 'sibling',
+      version: '1.0.0',
+    });
+    const borrowed = join(root, 'pub.borrowed-1.0.0');
+    mkdirSync(borrowed, { recursive: true });
+    symlinkSync(join(sibling, 'package.json'), join(borrowed, 'package.json'));
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['sibling']);
+    expect(result.diagnostics.filter((d) => d.level === 'warn').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('mainPathTraversalYieldsNullEntry', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.evil-1.0.0', {
+      publisher: 'pub',
+      name: 'evil',
+      version: '1.0.0',
+      main: '../../evil.js',
+    });
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions).toHaveLength(1);
+    expect(result.extensions[0]?.mainEntry).toBeNull();
+    expect(
+      result.diagnostics.some((d) => d.level === 'warn' && d.message.includes('main entry')),
+    ).toBe(true);
+  });
+
+  it('obsoleteDirSkippedInFallback', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.old-1.0.0', { publisher: 'pub', name: 'old', version: '1.0.0' });
+    writeExt(root, 'pub.live-1.0.0', { publisher: 'pub', name: 'live', version: '1.0.0' });
+    writeFileSync(join(root, '.obsolete'), JSON.stringify({ 'pub.old-1.0.0': true }), 'utf8');
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['live']);
+    expect(
+      result.diagnostics.some((d) => d.level === 'info' && d.message.includes('pub.old-1.0.0')),
+    ).toBe(true);
+  });
+
+  it('sameExtensionInTwoForksKeptAndDuplicateRootScannedOnce', async () => {
+    const home = makeTempDir();
+    const vscodeRoot = join(home, '.vscode', 'extensions');
+    const cursorRoot = join(home, '.cursor', 'extensions');
+    writeExt(vscodeRoot, 'pub.shared-1.0.0', {
+      publisher: 'pub',
+      name: 'shared',
+      version: '1.0.0',
+    });
+    writeExt(cursorRoot, 'pub.shared-1.0.0', {
+      publisher: 'pub',
+      name: 'shared',
+      version: '1.0.0',
+    });
+
+    const aliasRoot = join(home, 'alias-vscode');
+    symlinkSync(vscodeRoot, aliasRoot);
+
+    const result = await discoverExtensions({
+      homeDir: home,
+      env: {},
+      extraRoots: [{ path: aliasRoot, fork: 'custom' }],
+    });
+
+    expect(result.extensions).toHaveLength(2);
+    const keys = result.extensions.map((e) => e.installationKey);
+    expect(new Set(keys).size).toBe(2);
+    expect(result.extensions.map((e) => e.fork).sort()).toEqual(['cursor', 'vscode']);
+
+    const sorted = [...result.extensions].sort((a, b) => {
+      const k1 = extensionKey(a.id);
+      const k2 = extensionKey(b.id);
+      if (k1 !== k2) return k1 < k2 ? -1 : 1;
+      return a.installationKey < b.installationKey ? -1 : 1;
+    });
+    expect(result.extensions).toEqual(sorted);
+  });
+
+  it('extraRootTaggedCustom', async () => {
+    const customRoot = makeTempDir();
+    writeExt(customRoot, 'pub.custom-1.0.0', {
+      publisher: 'pub',
+      name: 'custom',
+      version: '1.0.0',
+    });
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: { VSCODE_EXTENSIONS: customRoot },
+    });
+    expect(result.extensions).toHaveLength(1);
+    expect(result.extensions[0]?.fork).toBe('custom');
+  });
+});
