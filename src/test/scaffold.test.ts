@@ -70,6 +70,7 @@ describe('Spec 01 — package.json manifest', () => {
     expect(commandIds).toEqual([
       'extCheckup.exportReport',
       'extCheckup.scan',
+      'extCheckup.showLogs',
       'extCheckup.showReport',
     ]);
   });
@@ -228,8 +229,8 @@ describe('Spec 01 — extension activation and stubs', () => {
     contexts.push(context);
 
     activate(context);
-    expect(context.subscriptions).toHaveLength(3);
-    expect(vscode.commands.registerCommand).toHaveBeenCalledTimes(3);
+    expect(context.subscriptions).toHaveLength(5);
+    expect(vscode.commands.registerCommand).toHaveBeenCalledTimes(4);
 
     const registeredIds = vi
       .mocked(vscode.commands.registerCommand)
@@ -238,13 +239,14 @@ describe('Spec 01 — extension activation and stubs', () => {
     expect(registeredIds).toEqual([
       'extCheckup.exportReport',
       'extCheckup.scan',
+      'extCheckup.showLogs',
       'extCheckup.showReport',
     ]);
 
     // Second activation in the same session is idempotent and does not throw.
     expect(() => activate(context)).not.toThrow();
-    expect(context.subscriptions).toHaveLength(3);
-    expect(vscode.commands.registerCommand).toHaveBeenCalledTimes(3);
+    expect(context.subscriptions).toHaveLength(5);
+    expect(vscode.commands.registerCommand).toHaveBeenCalledTimes(4);
   });
 
   it('stubHandlersResolveWithoutRejection', async () => {

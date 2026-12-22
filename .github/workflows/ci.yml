@@ -26,3 +26,12 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - run: npm run self-scan
+      - run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extcheckup-build-artifacts
+          path: |
+            *.vsix
+            self-scan-report.md
+            self-scan-report.json

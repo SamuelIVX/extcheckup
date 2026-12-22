@@ -286,6 +286,12 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
     }
   });
 
+  if (options.signal?.aborted) {
+    const abortErr = new Error('ExtCheckup: scan cancelled.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
   const threatIntelRequested = config.threatIntelEnabled && options.threatIntel !== undefined;
   const metadataRequested = threatIntelRequested && config.metadataEnabled;
   const intelFindings = new Map<string, readonly Finding[]>();
@@ -338,6 +344,12 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
         requests: enriched.requests,
         diagnostics: enriched.diagnostics,
       };
+
+      if (options.signal?.aborted) {
+        const abortErr = new Error('ExtCheckup: scan cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
 
       if (deadline.controller.signal.aborted) {
         diagnostics.push({

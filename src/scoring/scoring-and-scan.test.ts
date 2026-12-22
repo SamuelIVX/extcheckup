@@ -307,8 +307,8 @@ describe('Spec 06 — finalizeScan & runScan', () => {
   });
 
   it('disabledIntelNeverCreatesCacheKeyInScanHandler', async () => {
-    const scanMod = await import('../scan');
-    const runScanSpy = vi.spyOn(scanMod, 'runScan').mockResolvedValueOnce({
+    const runnerMod = await import('../scanRunner');
+    const runScanSpy = vi.spyOn(runnerMod, 'runScanInWorker').mockResolvedValueOnce({
       generatedAt: '2026-12-22T00:00:00.000Z',
       toolVersion: 'test',
       roots: [],
@@ -352,7 +352,7 @@ describe('Spec 06 — finalizeScan & runScan', () => {
       expect(secretGet).not.toHaveBeenCalled();
       expect(secretStore).not.toHaveBeenCalled();
       expect(runScanSpy).toHaveBeenCalledTimes(1);
-      expect(runScanSpy.mock.calls[0]?.[0]?.threatIntel).toBeUndefined();
+      expect(runScanSpy.mock.calls[0]?.[0]?.options.threatIntel).toBeUndefined();
       expect(stateUpdate).toHaveBeenCalledTimes(1);
     } finally {
       runScanSpy.mockRestore();
@@ -416,8 +416,8 @@ describe('Spec 06 — finalizeScan & runScan', () => {
       },
     } as unknown as vscode.WorkspaceConfiguration);
 
-    const scanMod = await import('../scan');
-    const runScanSpy = vi.spyOn(scanMod, 'runScan').mockResolvedValueOnce({
+    const runnerMod = await import('../scanRunner');
+    const runScanSpy = vi.spyOn(runnerMod, 'runScanInWorker').mockResolvedValueOnce({
       generatedAt: '2026-12-22T00:00:00.000Z',
       toolVersion: 'test',
       roots: [],
@@ -460,7 +460,7 @@ describe('Spec 06 — finalizeScan & runScan', () => {
     try {
       await scanHandler(ctx);
       expect(runScanSpy).toHaveBeenCalledTimes(1);
-      expect(runScanSpy.mock.calls[0]?.[0]?.threatIntel).toBeUndefined();
+      expect(runScanSpy.mock.calls[0]?.[0]?.options.threatIntel).toBeUndefined();
       const diagnostics = (saved.report as { diagnostics: { message: string }[] }).diagnostics;
       expect(diagnostics.some((d) => d.message.includes('extCheckup.scan.timeoutMs'))).toBe(true);
       expect(diagnostics.some((d) => d.message.includes('keychain locked'))).toBe(true);

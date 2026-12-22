@@ -6,9 +6,11 @@
  */
 
 import * as vscode from 'vscode';
-import { exportReportHandler, scanHandler, showReportHandler } from './commands';
+import { exportReportHandler, scanHandler, showLogsHandler, showReportHandler } from './commands';
+import { disposeLogs } from './log';
 
 const registeredCommands = new Set<string>();
+let logsDisposableRegistered = false;
 
 const COMMAND_HANDLERS: readonly (readonly [
   string,
@@ -17,6 +19,7 @@ const COMMAND_HANDLERS: readonly (readonly [
   ['extCheckup.scan', scanHandler],
   ['extCheckup.showReport', showReportHandler],
   ['extCheckup.exportReport', exportReportHandler],
+  ['extCheckup.showLogs', showLogsHandler],
 ];
 
 /**
@@ -28,6 +31,15 @@ const COMMAND_HANDLERS: readonly (readonly [
  * @param context - VS Code extension context.
  */
 export function activate(context: vscode.ExtensionContext): void {
+  if (!logsDisposableRegistered) {
+    logsDisposableRegistered = true;
+    context.subscriptions.push({
+      dispose(): void {
+        logsDisposableRegistered = false;
+        disposeLogs();
+      },
+    });
+  }
   for (const [id, handler] of COMMAND_HANDLERS) {
     if (registeredCommands.has(id)) {
       continue;

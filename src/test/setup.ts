@@ -26,6 +26,21 @@ vi.mock('vscode', () => ({
     showErrorMessage: vi.fn(async () => undefined),
     showQuickPick: vi.fn(async () => undefined),
     showTextDocument: vi.fn(async () => undefined),
+    createOutputChannel: vi.fn(() => ({
+      appendLine: vi.fn(),
+      show: vi.fn(),
+      dispose: vi.fn(),
+    })),
+    withProgress: vi.fn(
+      async (_options: unknown, task: (progress: unknown, token: unknown) => unknown) => {
+        const progress = { report: vi.fn() };
+        const token = {
+          isCancellationRequested: false,
+          onCancellationRequested: vi.fn(() => ({ dispose: vi.fn() })),
+        };
+        return task(progress, token);
+      },
+    ),
     createWebviewPanel: vi.fn(() => {
       const disposeHandlers: (() => void)[] = [];
       return {
@@ -59,5 +74,10 @@ vi.mock('vscode', () => ({
   },
   ViewColumn: {
     Active: 1,
+  },
+  ProgressLocation: {
+    Notification: 15,
+    SourceControl: 1,
+    Window: 10,
   },
 }));
