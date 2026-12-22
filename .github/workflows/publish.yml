@@ -43,10 +43,24 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npm run self-scan
+      - name: Check for existing GitHub Release (resume support)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "RELEASE_EXISTS=true" >> "${GITHUB_ENV}"
+            gh release download "${GITHUB_REF_NAME}" --pattern "${VSIX_PATH}" --clobber
+          else
+            echo "RELEASE_EXISTS=false" >> "${GITHUB_ENV}"
+          fi
       - name: Package VSIX once
+        if: env.RELEASE_EXISTS != 'true'
         run: npx vsce package --no-dependencies -o "${VSIX_PATH}"
+      - name: Self-scan packaged VSIX
+        if: env.RELEASE_EXISTS != 'true'
+        run: npm run self-scan -- --vsix "${VSIX_PATH}"
       - name: Generate SHA-256 and per-file hash manifest
+        if: env.RELEASE_EXISTS != 'true'
         run: |
           sha256sum "${VSIX_PATH}" > "${VSIX_PATH}.sha256"
           mkdir -p /tmp/extcheckup-manifest
@@ -72,10 +86,12 @@ jobs:
             fs.writeFileSync('release-manifest.json', JSON.stringify(out, null, 2) + '\n');
           "
       - name: Attest build provenance
+        if: env.RELEASE_EXISTS != 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ${{ env.VSIX_PATH }}
       - name: Create GitHub Release
+        if: env.RELEASE_EXISTS != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

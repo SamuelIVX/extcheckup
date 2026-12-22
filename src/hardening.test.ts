@@ -73,17 +73,26 @@ describe('Spec 08 — architecture & self-audit boundaries', () => {
 
   it('selfAuditForbiddenTokens', () => {
     const files = collectSourceFiles(SRC_ROOT);
-    const codeOnlyForbidden: readonly RegExp[] = [
+    const importOrExecForbidden: readonly RegExp[] = [
       /(?:require\s*\(\s*['"](?:node:)?child_process['"]|from\s+['"](?:node:)?child_process['"])/,
-      /\beval\s*\(/,
-      /\bnew\s+Function\s*\(/,
+      /(?<!['"`])\brequire\s*\(\s*[a-zA-Z_$][^)]*\)/,
     ];
+    const codeOnlyForbidden: readonly RegExp[] = [/\beval\s*\(/, /\bnew\s+Function\s*\(/];
     const httpRe = /http:\/\/(?!127\.0\.0\.1|localhost)/i;
+
+    // Sanity-check that the import/require audit regexes catch forbidden patterns.
+    expect(importOrExecForbidden[0]?.test("import cp from 'node:child_process';")).toBe(true);
+    expect(importOrExecForbidden[0]?.test("const cp = require('child_process');")).toBe(true);
+    expect(importOrExecForbidden[1]?.test('require(ext.mainEntry)')).toBe(true);
+
     for (const file of files) {
       const noComments = readFileSync(file, 'utf8')
         .replace(/\/\*[\s\S]*?\*\//g, '')
         .replace(/(^|[^:])\/\/.*$/gm, '$1');
       expect(httpRe.test(noComments), `Forbidden token ${httpRe} found in ${file}`).toBe(false);
+      for (const re of importOrExecForbidden) {
+        expect(re.test(noComments), `Forbidden token ${re} found in ${file}`).toBe(false);
+      }
 
       // Strip quoted strings and regex literals so rule definitions/reason text do not false-positive.
       const codeOnly = noComments
@@ -256,6 +265,7 @@ describe('Spec 08 — runtime guarantees & worker isolation', () => {
     });
 
     expect(report.discovered).toBe(1);
+    expect(report.activity.networkRequests).toEqual([]);
     expect(report.extensions[0]?.score).toBe(100);
     expect(report.extensions[0]?.severity).toBe('critical');
     expect(report.extensions[0]?.findings.some((f) => f.code === 'KNOWN_MALICIOUS')).toBe(true);

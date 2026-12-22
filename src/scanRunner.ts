@@ -302,8 +302,6 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
           () => {
             if (settled) return;
             settled = true;
-            activeWorkers.delete(worker);
-            void worker.terminate().catch(() => 0);
             const partial = lastPartial ?? emptyScanResult(true);
             codeResults.set(ext.installationKey, {
               findings: partial.findings,
@@ -315,9 +313,16 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
               message: `Extension scan hard-timed out after ${options.config.timeoutMs + GRACE_MS} ms for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}.`,
               path: ext.installDir,
             });
-            done++;
-            onProgress?.(done, total);
-            resolve();
+            // Keep slot and activeWorkers ownership until termination finishes.
+            void worker
+              .terminate()
+              .catch(() => 0)
+              .finally(() => {
+                activeWorkers.delete(worker);
+                done++;
+                onProgress?.(done, total);
+                resolve();
+              });
           },
           clampedDelay(options.config.timeoutMs + GRACE_MS),
         );

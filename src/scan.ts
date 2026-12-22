@@ -274,6 +274,11 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
       });
       codeResults.set(ext.installationKey, result);
     } catch (err) {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('ExtCheckup: scan cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const message = err instanceof Error ? err.message : String(err);
       diagnostics.push({
         level: 'error',
@@ -345,13 +350,7 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
         diagnostics: enriched.diagnostics,
       };
 
-      if (options.signal?.aborted) {
-        const abortErr = new Error('ExtCheckup: scan cancelled.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-
-      if (deadline.controller.signal.aborted) {
+      if (deadline.controller.signal.aborted && !options.signal?.aborted) {
         diagnostics.push({
           level: 'warn',
           message: `Threat-intel enrichment hit the ${2 * config.timeoutMs + 2_000} ms deadline; kept settled verdicts and marked unsettled extensions unknown.`,
@@ -366,6 +365,11 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
         }
       }
     } catch (err) {
+      if (options.signal?.aborted) {
+        const abortErr = new Error('ExtCheckup: scan cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const message = err instanceof Error ? err.message : String(err);
       if (deadline.controller.signal.aborted && lastPartial !== null) {
         const snap: EnrichPartial = lastPartial;
@@ -401,6 +405,12 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
       }
     } finally {
       deadline.cleanup();
+    }
+
+    if (options.signal?.aborted) {
+      const abortErr = new Error('ExtCheckup: scan cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
     }
   }
 

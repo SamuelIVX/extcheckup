@@ -250,6 +250,7 @@ async function runTask(task: WorkerTask): Promise<void> {
         blocklistUrl: options.config.blocklistUrl,
         cacheKey,
         now: () => new Date(options.nowIso),
+        ...(fixtureAdapters ? { skipDefaultBlocklist: true } : {}),
         onPartial: (partial) => {
           post({ type: 'enrichPartial', partial: serializePartial(partial) });
         },

@@ -22,16 +22,22 @@ and no PAT is stored in repository secrets.
    - `npm test`
    - `npm run build`
    - `npm run self-scan`
-4. Review `npx vsce ls` — confirm only `dist/`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, and `icon.png` are included.
-5. Package and verify locally:
+4. Run the required pre-release review gate and fix any valid findings before committing:
+   - `coderabbit review --agent`
+   - Security and maintainability reviews
+   - Webview accessibility and interface reviews
+5. Commit the version bump, `CHANGELOG.md`, and any review fixes.
+6. Review `npx vsce ls` — confirm only `dist/`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, and `icon.png` are included.
+7. Package, self-scan the packaged VSIX, and verify locally against committed `HEAD`:
    - `npm run package`
+   - `npm run self-scan -- --vsix extcheckup-<version>.vsix`
    - `npm run verify-release -- --vsix extcheckup-<version>.vsix --ref HEAD`
-6. Smoke test in a clean editor profile:
+8. Smoke test in a clean editor profile:
    - `code --extensions-dir "$(mktemp -d)" --install-extension extcheckup-<version>.vsix`
    - Run scan, open report, export Markdown & JSON, uninstall.
    - *(If `code` CLI is unavailable, perform manually and note in the PR.)*
-7. Push tag `v<version>` and approve the `release` environment gate.
-8. Verify the published artifact downloaded from the GitHub Release:
-   - `npm run verify-release -- --vsix <downloaded.vsix> --ref v<version>`
-9. Confirm the Marketplace listing installs cleanly in a fresh profile.
-10. Include the self-scan summary in release notes (optionally link third-party scans such as Socket / isMalicious / VirusTotal).
+9. Push tag `v<version>` and approve the `release` environment gate.
+10. Verify the published artifact downloaded from the GitHub Release:
+    - `npm run verify-release -- --vsix <downloaded.vsix> --ref v<version>`
+11. Confirm the Marketplace listing installs cleanly in a fresh profile.
+12. Include the self-scan summary in release notes (optionally link third-party scans such as Socket / isMalicious / VirusTotal).
