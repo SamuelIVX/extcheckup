@@ -1,0 +1,13 @@
+.github/**
+.gitignore
+.coderabbit.yaml
+src/**
+fixtures/**
+docs/**
+tsconfig.json
+biome.json
+vitest.config.ts
+**/*.test.ts
+**/*.map
+coverage/**
+node_modules/**

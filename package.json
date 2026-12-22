@@ -1,0 +1,139 @@
+{
+  "name": "extcheckup",
+  "displayName": "ExtCheckup — Audit Your Installed Extensions",
+  "description": "Audit the editor extensions already installed on this machine for supply-chain risk.",
+  "publisher": "samuelivx",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SamuelIVX/extcheckup"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Linters"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": true
+    }
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "extCheckup.scan",
+        "title": "ExtCheckup: Scan Installed Extensions"
+      },
+      {
+        "command": "extCheckup.showReport",
+        "title": "ExtCheckup: Show Last Report"
+      },
+      {
+        "command": "extCheckup.exportReport",
+        "title": "ExtCheckup: Export Report"
+      }
+    ],
+    "configuration": {
+      "title": "ExtCheckup",
+      "properties": {
+        "extCheckup.roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine"
+        },
+        "extCheckup.threatIntel.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine"
+        },
+        "extCheckup.threatIntel.blocklistUrl": {
+          "type": "string",
+          "default": "https://main.vscode-cdn.net/extensions/marketplace.json",
+          "scope": "machine"
+        },
+        "extCheckup.threatIntel.metadataEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine"
+        },
+        "extCheckup.scan.maxFileBytes": {
+          "type": "number",
+          "default": 5000000,
+          "minimum": 1024,
+          "scope": "machine"
+        },
+        "extCheckup.scan.maxFilesPerExtension": {
+          "type": "integer",
+          "default": 5000,
+          "minimum": 1,
+          "scope": "machine"
+        },
+        "extCheckup.scan.maxTotalBytesPerExtension": {
+          "type": "number",
+          "default": 100000000,
+          "minimum": 1024,
+          "scope": "machine"
+        },
+        "extCheckup.scan.timeoutMs": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 1000,
+          "scope": "machine"
+        },
+        "extCheckup.scan.concurrency": {
+          "type": "integer",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 16,
+          "scope": "machine"
+        },
+        "extCheckup.severityThreshold": {
+          "type": "string",
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "default": "info",
+          "scope": "machine"
+        },
+        "extCheckup.export.directory": {
+          "type": "string",
+          "default": "",
+          "scope": "machine"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsup src/extension.ts --format cjs --external vscode --out-dir dist",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src",
+    "test": "vitest run",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^26.6.12",
+    "@types/vscode": "~1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "tsup": "^8.5.1",
+    "typescript": "^7.1.2",
+    "vitest": "^4.1.12"
+  }
+}
