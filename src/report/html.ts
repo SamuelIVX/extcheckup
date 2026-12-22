@@ -1,0 +1,313 @@
+/**
+ * SECURITY: CSP-locked HTML renderer for the ExtCheckup webview report.
+ *
+ * Every dynamic value is HTML-escaped at render time. Uses a strict per-render
+ * nonce on both `<style>` and `<script>`, zero inline event handlers, zero
+ * remote assets, and `https:`-only external link buttons.
+ */
+
+import { isValidHttpsUrl } from '../threat/http';
+import type { ExtensionRisk, ScanReport, Severity } from '../types';
+import { escapeHtml, truncateEvidence } from './escape';
+import { REPORT_DISCLAIMER } from './markdown';
+
+export interface HtmlRenderOptions {
+  readonly nonce: string;
+  readonly cspSource: string;
+}
+
+const SEVERITY_ORDER: readonly Severity[] = ['critical', 'high', 'medium', 'low', 'info'];
+
+function renderActivity(report: ScanReport): string {
+  const skipped = report.activity.filesSkippedLowerBound
+    ? `≥ ${report.activity.filesSkipped}`
+    : String(report.activity.filesSkipped);
+
+  const rootsHtml =
+    report.roots.length === 0
+      ? '<li>No roots probed.</li>'
+      : report.roots
+          .map((root) => {
+            const state = root.exists ? `${root.extensionCount} extension(s)` : 'not found';
+            return `<li><strong>${escapeHtml(root.fork)}</strong>: <code>${escapeHtml(root.path)}</code> (${escapeHtml(state)})</li>`;
+          })
+          .join('');
+
+  const filesWrittenHtml =
+    report.activity.filesWritten.length === 0
+      ? 'none'
+      : report.activity.filesWritten.map((p) => `<code>${escapeHtml(p)}</code>`).join(', ');
+
+  const networkHtml =
+    report.activity.networkRequests.length === 0
+      ? '<p>No network requests were made during this scan.</p>'
+      : `<ul>${report.activity.networkRequests
+          .map((req) => {
+            const status = req.status !== undefined ? String(req.status) : req.ok ? 'ok' : 'failed';
+            return `<li><code>${escapeHtml(req.url)}</code> — ${escapeHtml(req.purpose)} (${escapeHtml(status)})</li>`;
+          })
+          .join('')}</ul>`;
+
+  return `
+  <section class="card" aria-labelledby="activity-heading">
+    <h2 id="activity-heading">What ExtCheckup did</h2>
+    <dl class="activity-grid">
+      <dt>Files read</dt><dd>${report.activity.filesRead}</dd>
+      <dt>Files skipped</dt><dd>${escapeHtml(skipped)}</dd>
+      <dt>Bytes read</dt><dd>${report.activity.bytesRead}</dd>
+      <dt>Files written</dt><dd>${filesWrittenHtml}</dd>
+      <dt>Threat intel requested</dt><dd>${report.activity.threatIntelRequested ? 'yes' : 'no'}</dd>
+      <dt>Metadata requested</dt><dd>${report.activity.metadataRequested ? 'yes' : 'no'}</dd>
+    </dl>
+    <h3>Roots scanned</h3>
+    <ul>${rootsHtml}</ul>
+    <h3>Network requests</h3>
+    ${networkHtml}
+  </section>`;
+}
+
+function renderExtensionCard(risk: ExtensionRisk, index: number): string {
+  const { extension } = risk;
+  const fullId = `${extension.id.publisher}.${extension.id.name}@${extension.id.version}`;
+  const detailId = `ext-detail-${index}`;
+  const searchKey =
+    `${fullId} ${extension.displayName} ${extension.description} ${extension.fork}`.toLowerCase();
+
+  const reasonsHtml =
+    risk.reasons.length === 0
+      ? '<p class="muted">No risk score contributions.</p>'
+      : `<ul>${risk.reasons
+          .map(
+            (r) =>
+              `<li><strong>${escapeHtml(r.code)}</strong> (+${r.contribution}): ${escapeHtml(r.text)}</li>`,
+          )
+          .join('')}</ul>`;
+
+  const findingsHtml =
+    risk.findings.length === 0
+      ? '<p class="muted">No findings.</p>'
+      : `<ul class="findings">${risk.findings
+          .map((f) => {
+            const title =
+              f.code === 'THREAT_INTEL_UNKNOWN' ? 'Unknown — feed unavailable' : f.title;
+            const loc =
+              f.file !== undefined
+                ? ` <span class="muted">(${escapeHtml(f.file)}${f.line !== undefined ? `:${f.line}` : ''})</span>`
+                : '';
+            const evidence =
+              f.evidence !== undefined
+                ? `<div class="evidence"><code>${escapeHtml(truncateEvidence(f.evidence))}</code></div>`
+                : '';
+            const ref =
+              f.reference !== undefined && isValidHttpsUrl(f.reference)
+                ? `<div><button type="button" class="link-btn" data-open-url="${escapeHtml(f.reference)}">${escapeHtml(f.reference)}</button></div>`
+                : '';
+            return `<li><span class="badge sev-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span> <strong>${escapeHtml(f.code)}</strong>: ${escapeHtml(title)}${loc}<div class="muted">${escapeHtml(f.detail)}</div>${evidence}${ref}</li>`;
+          })
+          .join('')}</ul>`;
+
+  return `
+  <article class="ext-card" data-severity="${escapeHtml(risk.severity)}" data-search="${escapeHtml(searchKey)}">
+    <div class="ext-header">
+      <div>
+        <span class="badge sev-${escapeHtml(risk.severity)}">${escapeHtml(risk.severity)}</span>
+        <span class="score">${risk.score}/100</span>
+        <h3 class="ext-title">${escapeHtml(extension.displayName)}</h3>
+        <div class="muted">${escapeHtml(fullId)} · ${escapeHtml(extension.fork)}</div>
+        ${extension.description ? `<p class="desc">${escapeHtml(extension.description)}</p>` : ''}
+      </div>
+      <button type="button" class="toggle-btn" aria-expanded="false" aria-controls="${detailId}">Details</button>
+    </div>
+    <div id="${detailId}" class="ext-detail" hidden>
+      <h4>Score reasons</h4>
+      ${reasonsHtml}
+      <h4>Findings</h4>
+      ${findingsHtml}
+    </div>
+  </article>`;
+}
+
+/**
+ * Render a complete, CSP-locked HTML document for a `ScanReport`.
+ */
+export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions): string {
+  const nonce = escapeHtml(options.nonce);
+  const cspSource = escapeHtml(options.cspSource);
+  const csp = `default-src 'none'; style-src ${cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:;`;
+
+  const summaryButtons = [
+    `<button type="button" class="filter-btn active" data-filter="all" aria-pressed="true">all (${report.summary.total})</button>`,
+    ...SEVERITY_ORDER.map(
+      (sev) =>
+        `<button type="button" class="filter-btn" data-filter="${sev}" aria-pressed="false">${sev} (${report.summary[sev]})</button>`,
+    ),
+  ].join('');
+
+  let extensionsBody: string;
+  if (report.extensions.length === 0) {
+    extensionsBody =
+      report.discovered === 0
+        ? '<p class="empty">No extensions were found in the scanned roots.</p>'
+        : `<p class="empty">No extensions met the severity threshold (<code>extCheckup.severityThreshold</code>); ${report.discovered} extension(s) were discovered.</p>`;
+  } else {
+    extensionsBody = report.extensions.map((risk, idx) => renderExtensionCard(risk, idx)).join('');
+  }
+
+  const diagnosticsHtml =
+    report.diagnostics.length === 0
+      ? '<p class="muted">No diagnostics.</p>'
+      : `<ul>${report.diagnostics
+          .map((d) => {
+            const loc = d.path ? ` (<code>${escapeHtml(d.path)}</code>)` : '';
+            return `<li><strong>[${escapeHtml(d.level)}]</strong> ${escapeHtml(d.message)}${loc}</li>`;
+          })
+          .join('')}</ul>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ExtCheckup Report</title>
+  <style nonce="${nonce}">
+    :root {
+      color-scheme: light dark;
+      font-family: var(--vscode-font-family, system-ui, sans-serif);
+      color: var(--vscode-foreground, #1f2328);
+      background: var(--vscode-editor-background, #ffffff);
+    }
+    body { margin: 0; padding: 1.25rem; line-height: 1.45; }
+    header, main { max-width: 960px; margin: 0 auto; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 1rem; margin-bottom: 1rem; }
+    h1 { margin: 0 0 0.25rem; font-size: 1.4rem; }
+    h2 { margin: 0 0 0.75rem; font-size: 1.1rem; }
+    h3 { margin: 0.5rem 0 0.25rem; font-size: 1rem; }
+    h4 { margin: 0.75rem 0 0.25rem; font-size: 0.9rem; }
+    .disclaimer { margin: 0; font-size: 0.875rem; opacity: 0.85; }
+    .muted { font-size: 0.85rem; opacity: 0.8; }
+    .card, .ext-card { border: 1px solid var(--vscode-panel-border, #d0d7de); border-radius: 6px; padding: 0.9rem 1rem; margin-bottom: 0.9rem; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.9rem; }
+    button { font: inherit; color: var(--vscode-button-foreground, inherit); background: var(--vscode-button-secondaryBackground, transparent); border: 1px solid var(--vscode-panel-border, #8c959f); border-radius: 4px; padding: 0.3rem 0.6rem; cursor: pointer; }
+    button.active { background: var(--vscode-button-background, #0969da); color: var(--vscode-button-foreground, #fff); border-color: transparent; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--vscode-focusBorder, #0969da); outline-offset: 2px; }
+    .link-btn { background: none; border: none; padding: 0; color: var(--vscode-textLink-foreground, #0969da); text-decoration: underline; text-align: left; }
+    input[type="search"] { font: inherit; padding: 0.3rem 0.5rem; border: 1px solid var(--vscode-input-border, #8c959f); border-radius: 4px; background: var(--vscode-input-background, transparent); color: var(--vscode-input-foreground, inherit); }
+    .ext-header { display: flex; justify-content: space-between; gap: 1rem; align-items: start; }
+    .ext-title { display: inline; margin: 0; }
+    .desc { margin: 0.35rem 0 0; }
+    .badge { display: inline-block; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; padding: 0.1rem 0.45rem; border-radius: 999px; border: 1px solid currentColor; margin-right: 0.35rem; }
+    .sev-critical, .sev-high { color: var(--vscode-errorForeground, #cf222e); }
+    .sev-medium { color: var(--vscode-editorWarning-foreground, #9a6700); }
+    .sev-low, .sev-info { color: var(--vscode-descriptionForeground, #57606a); }
+    .score { font-weight: 600; margin-right: 0.5rem; }
+    .activity-grid { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0 0 0.5rem; }
+    .activity-grid dt { font-weight: 600; }
+    .activity-grid dd { margin: 0; }
+    .evidence code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+    .findings li { margin-bottom: 0.5rem; }
+    .empty { font-style: italic; }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>ExtCheckup Report</h1>
+      <p class="disclaimer">${escapeHtml(REPORT_DISCLAIMER)}</p>
+      <p class="muted">Generated ${escapeHtml(report.generatedAt)} · Tool v${escapeHtml(report.toolVersion)} · ${report.discovered} discovered</p>
+    </div>
+    <button type="button" id="export-btn">Export report</button>
+  </header>
+  <main>
+    ${renderActivity(report)}
+    <section aria-labelledby="extensions-heading">
+      <h2 id="extensions-heading">Extensions</h2>
+      <div class="toolbar" role="group" aria-label="Filter extensions by severity">
+        ${summaryButtons}
+        <label class="muted" for="search-input">Search</label>
+        <input id="search-input" type="search" placeholder="Filter by id, name, or fork" />
+      </div>
+      <p id="result-count" class="muted" aria-live="polite">Showing ${report.extensions.length} of ${report.extensions.length} extension(s).</p>
+      <div id="extension-list">${extensionsBody}</div>
+    </section>
+    <section class="card" aria-labelledby="diagnostics-heading">
+      <h2 id="diagnostics-heading">Diagnostics</h2>
+      ${diagnosticsHtml}
+    </section>
+  </main>
+  <script nonce="${nonce}">
+    (function () {
+      const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+      const cards = Array.from(document.querySelectorAll('.ext-card'));
+      const filterBtns = Array.from(document.querySelectorAll('.filter-btn'));
+      const searchInput = document.getElementById('search-input');
+      const countEl = document.getElementById('result-count');
+      let activeSeverity = 'all';
+
+      function applyFilters() {
+        const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
+        let visible = 0;
+        for (const card of cards) {
+          const sev = card.getAttribute('data-severity') || '';
+          const hay = card.getAttribute('data-search') || '';
+          const matchSev = activeSeverity === 'all' || sev === activeSeverity;
+          const matchText = !query || hay.includes(query);
+          const show = matchSev && matchText;
+          card.hidden = !show;
+          if (show) visible++;
+        }
+        if (countEl) {
+          countEl.textContent = 'Showing ' + visible + ' of ' + cards.length + ' extension(s).';
+        }
+      }
+
+      for (const btn of filterBtns) {
+        btn.addEventListener('click', function () {
+          activeSeverity = btn.getAttribute('data-filter') || 'all';
+          for (const b of filterBtns) {
+            const isActive = b === btn;
+            b.classList.toggle('active', isActive);
+            b.setAttribute('aria-pressed', String(isActive));
+          }
+          applyFilters();
+        });
+      }
+
+      if (searchInput) {
+        searchInput.addEventListener('input', applyFilters);
+      }
+
+      for (const btn of document.querySelectorAll('.toggle-btn')) {
+        btn.addEventListener('click', function () {
+          const targetId = btn.getAttribute('aria-controls');
+          const detail = targetId ? document.getElementById(targetId) : null;
+          if (!detail) return;
+          const expanded = btn.getAttribute('aria-expanded') === 'true';
+          btn.setAttribute('aria-expanded', String(!expanded));
+          detail.hidden = expanded;
+        });
+      }
+
+      for (const linkBtn of document.querySelectorAll('.link-btn')) {
+        linkBtn.addEventListener('click', function () {
+          const url = linkBtn.getAttribute('data-open-url');
+          if (url && vscode) {
+            vscode.postMessage({ type: 'openExternal', url });
+          }
+        });
+      }
+
+      const exportBtn = document.getElementById('export-btn');
+      if (exportBtn) {
+        exportBtn.addEventListener('click', function () {
+          if (vscode) {
+            vscode.postMessage({ type: 'export' });
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
