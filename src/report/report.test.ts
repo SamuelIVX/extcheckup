@@ -300,11 +300,12 @@ describe('Spec 07 — panel lifecycle & commands', () => {
 
     expect(
       await handleWebviewMessage(
-        { type: 'openExternal', url: 'https://example.com/advisory' },
+        { type: 'openExternal', url: '  https://example.com/advisory  ' },
         async () => {},
       ),
     ).toBe(true);
     expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(vscode.Uri.parse).toHaveBeenCalledWith('https://example.com/advisory');
   });
 
   it('showReportWithoutStoredReportAndInvalidReport', async () => {
@@ -330,6 +331,15 @@ describe('Spec 07 — panel lifecycle & commands', () => {
         summary: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 },
         activity: {},
         diagnostics: [],
+      }),
+    );
+    // Malformed nested extension fields must also be rejected cleanly.
+    await showReportHandler(
+      makeContext({
+        ...makeReport(),
+        extensions: [
+          { extension: { id: {} }, score: 0, severity: 'info', findings: [], reasons: [] },
+        ],
       }),
     );
     expect(createSpy).not.toHaveBeenCalled();

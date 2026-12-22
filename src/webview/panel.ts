@@ -37,13 +37,14 @@ export async function handleWebviewMessage(
     return true;
   }
   if (msg.type === 'openExternal') {
-    if (typeof msg.url !== 'string' || !isValidHttpsUrl(msg.url)) {
+    const url = typeof msg.url === 'string' ? msg.url.trim() : undefined;
+    if (url === undefined || !isValidHttpsUrl(url)) {
       await vscode.window.showWarningMessage(
         'ExtCheckup refused to open a non-HTTPS reference link.',
       );
       return false;
     }
-    await vscode.env.openExternal(vscode.Uri.parse(msg.url));
+    await vscode.env.openExternal(vscode.Uri.parse(url));
     return true;
   }
   return false;

@@ -124,6 +124,24 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
     return false;
   }
 
+  for (const req of a.networkRequests) {
+    if (
+      !isRecord(req) ||
+      typeof req.url !== 'string' ||
+      typeof req.purpose !== 'string' ||
+      typeof req.ok !== 'boolean' ||
+      (req.status !== undefined && typeof req.status !== 'number')
+    ) {
+      return false;
+    }
+  }
+
+  for (const written of a.filesWritten) {
+    if (typeof written !== 'string') {
+      return false;
+    }
+  }
+
   for (const root of value.roots) {
     if (
       !isRecord(root) ||
@@ -141,6 +159,12 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
       !isRecord(risk) ||
       !isRecord(risk.extension) ||
       !isRecord(risk.extension.id) ||
+      typeof risk.extension.id.publisher !== 'string' ||
+      typeof risk.extension.id.name !== 'string' ||
+      typeof risk.extension.id.version !== 'string' ||
+      typeof risk.extension.displayName !== 'string' ||
+      typeof risk.extension.description !== 'string' ||
+      typeof risk.extension.fork !== 'string' ||
       typeof risk.score !== 'number' ||
       typeof risk.severity !== 'string' ||
       !Array.isArray(risk.findings) ||
@@ -148,10 +172,42 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
     ) {
       return false;
     }
+
+    for (const f of risk.findings) {
+      if (
+        !isRecord(f) ||
+        typeof f.code !== 'string' ||
+        typeof f.severity !== 'string' ||
+        typeof f.title !== 'string' ||
+        typeof f.detail !== 'string' ||
+        (f.file !== undefined && typeof f.file !== 'string') ||
+        (f.line !== undefined && typeof f.line !== 'number') ||
+        (f.evidence !== undefined && typeof f.evidence !== 'string') ||
+        (f.reference !== undefined && typeof f.reference !== 'string')
+      ) {
+        return false;
+      }
+    }
+
+    for (const r of risk.reasons) {
+      if (
+        !isRecord(r) ||
+        typeof r.code !== 'string' ||
+        typeof r.text !== 'string' ||
+        typeof r.contribution !== 'number'
+      ) {
+        return false;
+      }
+    }
   }
 
   for (const diag of value.diagnostics) {
-    if (!isRecord(diag) || typeof diag.level !== 'string' || typeof diag.message !== 'string') {
+    if (
+      !isRecord(diag) ||
+      typeof diag.level !== 'string' ||
+      typeof diag.message !== 'string' ||
+      (diag.path !== undefined && typeof diag.path !== 'string')
+    ) {
       return false;
     }
   }
@@ -173,7 +229,7 @@ export function writeReportAtomic(targetDir: string, filename: string, contents:
   const finalPath = join(targetDir, filename);
   const tempPath = join(targetDir, `${filename}.${process.pid}.${Date.now()}.tmp`);
   try {
-    writeFileSync(tempPath, contents, 'utf8');
+    writeFileSync(tempPath, contents, { encoding: 'utf8', mode: 0o600 });
     renameSync(tempPath, finalPath);
     return finalPath;
   } catch (err) {
