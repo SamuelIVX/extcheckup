@@ -81,7 +81,7 @@ Each control is owned by a spec:
 | Question | Control | Spec |
 |---|---|---|
 | Does it run when I'm not looking? | No `activationEvents` (commands only), no startup activation; inert until invoked. | `01`, `08` |
-| What can it access? | `extensionKind: ["ui"]`, no `extensionDependencies`/`extensionPack`, untrusted-workspace safe; reads only discovered extension roots, writes only `globalStorageUri` + export dir, never writes extension dirs. | `01`, `02`, `08` |
+| What can it access? | `extensionKind: ["ui"]`, no `extensionDependencies`/`extensionPack`, untrusted-workspace safe; reads only discovered extension roots and profile `extensions.json` files, writes only `globalStorageUri` + export dir (plus VS Code `workspaceState`/`SecretStorage`), never writes extension dirs. | `01`, `02`, `08` |
 | What leaves my machine? | Nothing by default (`threatIntelEnabled` is the single network master switch); when enabled, only `publisher.name`/version. | `05`, `08` |
 | How do I see what it did? | Report "What ExtCheckup did" activity section: files read/skipped, files written, every network request (empty on a default run), intel opt-in state. | `06`, `07` |
 | Could the binary differ from the source? | Public MIT repo; CI-only publish from protected `v*` tag in a protected environment; lockfile + `npm ci`; one bundled dep (`acorn`); GitHub Release with VSIX + SHA-256 + per-file manifest + SLSA provenance; `npm run verify-release` rebuilds and compares. | `08` |

@@ -53,11 +53,15 @@ transitive delivery paths across the installed set.
    that id exists in the source's fork, the edge SHALL point to the raw id with
    `resolved: false` (an installation in another fork does not satisfy the dependency).
 4. WHEN an extension is the target of at least one resolved edge, THE SYSTEM SHALL emit
-   `TRANSITIVE_DEPENDENCY` (medium) on that extension, naming in `detail` each delivery path
-   from the declaring root installation(s) to the target (e.g. `A → B → C`), whether the final
-   edge was a dependency or a pack entry, and the number of paths when more than 10 exist
-   (the first 10 paths are listed in deterministic order). The path SHALL be in the finding
-   itself so the chain stays visible when intermediate extensions are filtered out by
+   `TRANSITIVE_DEPENDENCY` (medium) on that extension, naming in `detail` up to 10 delivery
+   paths from the declaring root installation(s) to the target (e.g. `A → B → C`), whether the
+   final edge was a dependency or a pack entry. Paths SHALL be enumerated in deterministic
+   order (roots by `installationKey` asc, edges by target key asc) under a hard work cap of
+   10,000 visited path prefixes per target; it SHALL NOT compute an exact total, which can be
+   factorial on dense graphs. When more than 10 paths exist, or the work cap is reached,
+   `detail` SHALL state a lower bound ("showing first 10 of at least N paths"; "enumeration
+   stopped at the cap, at least N paths") instead of an exact count. The path SHALL be in the
+   finding itself so the chain stays visible when intermediate extensions are filtered out by
    `severityThreshold`.
 5. WHEN an `extensionDependencies` entry is unresolved, THE SYSTEM SHALL emit
    `MISSING_DEPENDENCY` (medium) on the declaring extension. Unresolved `extensionPack` entries
@@ -100,6 +104,10 @@ transitive delivery paths across the installed set.
    SHALL leave the edge unresolved (`resolved: false`) and emit `MISSING_DEPENDENCY` for a
    dependency (no finding for a pack entry) — the other fork's installation is not visible to
    the source editor.
+9. WHEN delivery-path enumeration reaches the 10,000-prefix work cap, THE SYSTEM SHALL stop
+   enumerating, keep the first 10 paths in deterministic order, report the lower bound in
+   `detail` (R4), emit an `info` diagnostic naming the target, and continue with the rest of
+   the graph.
 
 ## Acceptance Criteria
 - Each manifest rule has a fixture and a test asserting the exact `(code, severity)` pair (R1).
@@ -115,6 +123,9 @@ transitive delivery paths across the installed set.
 - A dense cyclic graph stops at the 200-cycle cap with an `info` diagnostic (R6).
 - Empty input yields an empty graph and empty findings map (R7).
 - Two installed versions of B resolve edges only to the higher version (R8).
+- A dense graph whose simple-path count would be huge terminates within the 10,000-prefix cap,
+  lists the first 10 paths deterministically, and reports a lower bound rather than an exact
+  total (R4, Failure 9).
 - Findings are sorted deterministically across runs (R9).
 
 ## Design
@@ -147,6 +158,13 @@ edge resolves only against installations in the source installation's `fork` (th
 editor can only load those), to that version's installation (smallest `installationKey` on a
 tie), else keeps the raw string with `resolved: false`.
 
+**Delivery-path enumeration:** for each target, DFS from every resolved root in `installationKey`
+order over resolved edges, visiting simple paths in sorted-neighbor order, keeping the first 10
+paths that end at the target and counting every visited prefix against a 10,000 cap per target.
+A `truncated` flag (more than 10 paths found or the cap hit) switches the `detail` wording to a
+lower bound (`at least N`) and adds the Failure 9 diagnostic; retained paths are sorted
+lexicographically before formatting.
+
 **Cycle enumeration:** Johnson's algorithm over the simple directed graph (nodes =
 `installationKey`), bounded at 200 cycles per graph; report each simple cycle once
 (canonicalize by rotating to the lexicographically smallest member so A→B→A and B→A→B are the
@@ -178,6 +196,7 @@ member installation.
 - `dependencyResolvesOnlyWithinSourceFork` (R3, Failure 8)
 - `transitiveDependencyOnTarget` (R4)
 - `transitiveDependencyNamesFullPath` (R4)
+- `transitiveDependencyPathsBoundedAndDeterministic` (R4, Failure 9)
 - `unresolvedPackIsNotAFinding` (R5)
 - `malformedDependencyIdYieldsDiagnostic` (Failure 2)
 - `cycleDetectedOncePerMemberAndTerminates` (R6, Failure 3–4)
@@ -189,7 +208,8 @@ member installation.
   `ACTIVATION_STARTUP` for `activationEvents: ['*']`, R2); version regex missing the `$` anchor
   (would match `0.0.1-beta`); cycle walk lacking a visited set (would loop); unresolved-pack
   mistakenly emitting `MISSING_DEPENDENCY` (R5); `TRANSITIVE_DEPENDENCY` naming only the direct
-  parent instead of the full path (R4).
+  parent instead of the full path (R4); delivery-path walk without the work cap or reporting
+  an exact count after truncation (R4, Failure 9).
 
 ## Constraints
 - Dependencies: `01-project-scaffold.md`, `02-extension-inventory.md`.

@@ -89,7 +89,8 @@ discover installed extensions
         → report panel / Markdown / JSON export
 ```
 
-The scan is deterministic (same extensions and settings produce the same report) and offline by
+Findings and scoring are deterministic (the same extensions, files, and settings produce the
+same findings and scores; only the report's `generatedAt` timestamp changes) and offline by
 default. There is no AI in the loop by design: an auditor that cannot explain *why* it scored
 something is worse than useless.
 
@@ -101,8 +102,8 @@ taken on faith:
 
 | Question | Answer |
 |---|---|
-| **What does it read?** | Only extension directories under the roots it discovers (manifests and bundled JavaScript). It does not read your workspace files. |
-| **What does it write?** | A small cache in the extension's own storage (only when threat intel is enabled) and the report files you explicitly export. It never writes to extension directories. |
+| **What does it read?** | Extension directories under the roots it discovers (manifests and bundled JavaScript), plus editor profile `extensions.json` files under user-data directories (to learn which extensions each profile has installed). It does not read your workspace files. |
+| **What does it write?** | The last report in VS Code's `workspaceState`, a small cache in the extension's own storage (only when threat intel is enabled), the per-install cache key in VS Code's `SecretStorage`, and the report files you explicitly export. It never writes to extension directories. |
 | **What does it send?** | **Nothing by default.** Network access is off unless you enable threat intel. When enabled, only extension identity (`publisher.name`, and version where a feed supports it) is sent to the configured feed — never source code, file paths, or evidence. |
 | **What does it never do?** | Run on startup, execute extension code, write to extension directories, send telemetry, use `child_process`/`eval` on scanned code, or load remote assets in its report UI. |
 

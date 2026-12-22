@@ -119,7 +119,13 @@ numeric one. It is defined once here so every phase tests against the same seman
 
   ```ts
   const report = await runScan({
-    config: { ...DEFAULT_CONFIG, threatIntelEnabled: true },
+    config: {
+      ...DEFAULT_CONFIG,
+      threatIntelEnabled: true,
+      // 05 R8: metadata is fetched only when both switches are true — set true for fixtures
+      // that expect metadata findings, false otherwise
+      metadataEnabled: expectsMetadataFindings,
+    },
     homeDir: emptyTempHome,          // isolates discovery from the developer's machine
     env: {},                         // ignore VSCODE_EXTENSIONS
     extraRoots: [{ path: fixtureRoot, fork: 'custom' }],

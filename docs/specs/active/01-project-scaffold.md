@@ -305,6 +305,7 @@ export interface NetworkRequest {
 export interface ScanActivity {
   readonly filesRead: number;
   readonly filesSkipped: number;
+  readonly filesSkippedLowerBound: boolean; // true when any extension hit maxFilesPerExtension
   readonly bytesRead: number;
   readonly networkRequests: readonly NetworkRequest[]; // empty on a default run
   readonly filesWritten: readonly string[];            // cache paths only (scan phase)

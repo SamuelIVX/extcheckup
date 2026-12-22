@@ -65,8 +65,10 @@ with the static findings from 04.
    A `null`/unknown field SHALL produce no finding.
 9. WHEN a metadata fetch fails, THE SYSTEM SHALL record a `warn` diagnostic and continue with no
    metadata findings — it SHALL NOT fail the scan.
-10. WHEN calling any feed, THE SYSTEM SHALL enforce a per-request timeout, at most one retry
-    with backoff, and a bounded concurrency.
+10. WHEN calling any feed, THE SYSTEM SHALL enforce a per-request timeout of
+    `options.timeoutMs`, at most one retry with backoff, and a bounded concurrency (at most 2
+    requests in flight), and SHALL derive every request's abort signal from `options.signal`;
+    an aborted call SHALL fail closed (`unknown`) without throwing.
 11. WHEN writing the cache, THE SYSTEM SHALL write atomically (temp file + rename) under the
     provided `cacheDir` with a `cacheVersion` and an HMAC-SHA256 over the canonical JSON payload
     keyed by a per-install secret in `SecretStorage` (created on first use); on read it SHALL
@@ -101,6 +103,9 @@ with the static findings from 04.
    any `malicious` wins; else any `suspicious`; else if any queried feed failed (`unknown`) the
    merged verdict is `unknown` (a failed lookup never downgrades to `clean`); `clean` only when
    every queried feed succeeded and none listed the extension.
+9. WHEN `options.signal` aborts (the enrichment deadline), THE SYSTEM SHALL abort in-flight
+   requests, treat every unfinished feed as failed (`unknown`), and return promptly with the
+   results and diagnostics gathered so far.
 
 ## Acceptance Criteria
 - With intel disabled (even with `metadataEnabled: true`), a spy on `fetch`/`https.request`
@@ -142,6 +147,7 @@ export interface EnrichOptions {
   readonly threatIntelEnabled: boolean; // master switch for ALL network in this module
   readonly metadataEnabled: boolean;    // effective only when threatIntelEnabled is true
   readonly timeoutMs: number;
+  readonly signal?: AbortSignal;        // enrichment deadline (06 R8, 08); aborts in-flight requests
   readonly cacheDir: string;
   readonly blocklistUrl: string;
   readonly cacheKey: Buffer;            // per-install HMAC key from SecretStorage

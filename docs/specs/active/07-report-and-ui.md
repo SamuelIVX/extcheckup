@@ -56,11 +56,14 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
 8. WHEN exporting Markdown, THE SYSTEM SHALL include the disclaimer, scan metadata (`generatedAt`,
    `toolVersion`, roots), summary counts, each extension's score/severity/reasons/findings, and
    diagnostics; **every** untrusted value — in headings, bullets, and table cells — SHALL pass
-   through `escapeMarkdown()`, which SHALL first replace CR/LF and other control characters with
-   a single space (so a value cannot break out of a heading, table row, or list item with
-   injected newlines) and then backslash-escape Markdown/HTML metacharacters including `\`,
-   `` ` ``, `*`, `_`, `{`, `}`, `[`, `]`, `(`, `)`, `#`, `+`, `-`, `.`, `!`, `<`, `>`, `|` so a
-   value like `![x](https://host/pixel)` cannot become an image or link.
+   through `escapeMarkdown()`, which SHALL first encode control characters visibly and
+   reversibly — CR → `\r`, LF → `\n`, TAB → `\t`, other C0 controls, DEL, U+0085, U+2028, U+2029
+   → `\uXXXX` (literal backslash-u-hex) — so no raw newline or control character survives (a
+   value cannot break out of a heading, table row, or list item) while distinct inputs stay
+   distinguishable (`/tmp/ext\nstore` and `/tmp/ext store` export differently); it SHALL then
+   backslash-escape `\` first and the Markdown/HTML metacharacters `` ` ``, `*`, `_`, `{`, `}`,
+   `[`, `]`, `(`, `)`, `#`, `+`, `-`, `.`, `!`, `<`, `>`, `|` so a value like
+   `![x](https://host/pixel)` cannot become an image or link. JSON export keeps the raw strings.
 9. WHEN exporting JSON, THE SYSTEM SHALL emit `JSON.stringify(report, null, 2)` — the complete
    `ScanReport` with no field dropped.
 10. WHEN displaying severity, THE SYSTEM SHALL show a text label (`critical`, `high`, `medium`,
@@ -80,8 +83,9 @@ phase also wires the two report commands (`extCheckup.showReport`, `extCheckup.e
 15. WHEN rendering HTML or Markdown, THE SYSTEM SHALL include a **"What ExtCheckup did"** activity
     section from `report.activity`: roots scanned, files read / skipped and bytes read, files
     written, threat-intel/metadata requested state, and the network-request list. When
-    `networkRequests` is empty it SHALL read "No network requests were made during this scan." —
-    never omit the section.
+    `activity.filesSkippedLowerBound` is true, the skipped count SHALL render as `≥ N` (never a
+    bare exact number). When `networkRequests` is empty it SHALL read "No network requests were
+    made during this scan." — never omit the section.
 
 ## Failure Modes & Edge Cases
 1. WHEN a stored report fails to parse or lacks required fields, THE SYSTEM SHALL treat it as
@@ -131,7 +135,7 @@ export function renderReportJson(report: ScanReport): string;
 
 // src/report/escape.ts
 export function escapeHtml(value: string): string;
-export function escapeMarkdown(value: string): string;   // flattens CR/LF/control chars to a space, then escapes \ ` * _ { } [ ] ( ) # + - . ! < > |
+export function escapeMarkdown(value: string): string;   // encodes control chars visibly (\r \n \t \uXXXX), then escapes \ ` * _ { } [ ] ( ) # + - . ! < > |
 export function safeJsonForScript(value: unknown): string; // escapes <, >, &
 
 // src/webview/panel.ts
@@ -214,9 +218,11 @@ and a disposal handler. On `onDidReceiveMessage`, it handles `openExternal` (htt
 - `emptyReportRendersEmptyState` (R11)
 - `filteredEmptyReportDoesNotClaimNothingFound` (R11)
 - `markdownExportEscapesImageAndLinkSyntax` (R8)
-- `markdownExportFlattensNewlinesInUntrustedValues` (R8) — e.g. a publisher containing
-  `\n\n# injected` or `\n| forged | row |` stays on one escaped line
+- `markdownExportEncodesControlCharsReversibly` (R8) — a publisher containing `\n\n# injected`
+  or `\n| forged | row |` stays on one line with visible `\n` escapes; `/tmp/ext\nstore` and
+  `/tmp/ext store` export differently; no raw CR/LF/control character appears in the output
 - `activitySectionShowsZeroNetworkByDefault` (R15)
+- `activitySectionRendersLowerBoundSkippedCount` (R15)
 - `activitySectionListsFeedRequestsWhenEnabled` (R15)
 - `styleElementCarriesNonceAndCspAllowsIt` (R1)
 - `unknownIntelRenderedAsUnknownNotSafe` (R12)
@@ -225,9 +231,9 @@ and a disposal handler. On `onDidReceiveMessage`, it handles `openExternal` (htt
 - High-risk mutants to kill: dropping the escape call on one field (R2); accepting `http:` in
   the URL check (R4); rendering `unknown` as `clean` (R12); creating a second panel (R6);
   omitting the disclaimer (Acceptance); JSON export dropping `diagnostics` (R9); dropping the
-  Markdown escape on headings or bullets (R8); omitting the newline flattening in
-  `escapeMarkdown` (R8); omitting the style nonce (R1); conflating filtered-empty with
-  discovered-empty (R11).
+  Markdown escape on headings or bullets (R8); omitting control-character encoding in
+  `escapeMarkdown` (R8); flattening control chars to a space instead of encoding them (R8);
+  omitting the style nonce (R1); conflating filtered-empty with discovered-empty (R11).
 
 ## Constraints
 - Dependencies: `01` (types, command stubs, config), `06` (`ScanReport` producer). Consumes

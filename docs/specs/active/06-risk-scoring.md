@@ -56,6 +56,10 @@ escalate above what any single signal would.
    (03) → graph analysis (03, collecting its diagnostics) → static scan (04) → threat
    intel/metadata (05) → merge findings → score each extension (06) → assemble `ScanReport`
    through the pure `finalizeScan` helper (Design), which the isolated runner in `08` also uses.
+   The threat-intel step SHALL be bounded by an enrichment deadline of `2 * config.timeoutMs +
+   2_000` ms (one request timeout, its single retry, and 2 s grace), passed to
+   `enrichExtensions` as `EnrichOptions.signal`; WHEN the deadline fires, enrichment is aborted
+   and handled as Failure 5 — the local results are always preserved.
 9. WHEN `runScan` builds the report, THE SYSTEM SHALL sort `extensions` by severity desc then
    `installationKey` asc, and SHALL compute `summary` counts (`total` plus one per `Severity`)
    over the extensions included after the threshold filter.
@@ -73,10 +77,11 @@ escalate above what any single signal would.
 14. WHEN `onProgress` is provided, THE SYSTEM SHALL call it after each extension finishes
     scanning with `(done, total)`; `total` is the number of discovered installations.
 15. WHEN `runScan` builds the report, THE SYSTEM SHALL populate `report.activity`:
-    `filesRead`/`filesSkipped`/`bytesRead` summed from the 04 `ScanStats`, `networkRequests`
-    from `EnrichResult.requests` (empty when intel is disabled), `filesWritten` listing the
-    cache file path when the scan wrote one, and `threatIntelRequested` /
-    `metadataRequested` reflecting the effective settings.
+    `filesRead`/`filesSkipped`/`bytesRead` summed from the 04 `ScanStats` with
+    `filesSkippedLowerBound` true when any extension's `ScanStats.filesSkippedLowerBound` is
+    true, `networkRequests` from `EnrichResult.requests` (empty when intel is disabled),
+    `filesWritten` listing the cache file path when the scan wrote one, and
+    `threatIntelRequested` / `metadataRequested` reflecting the effective settings.
 
 ## Failure Modes & Edge Cases
 1. WHEN the sum of weights exceeds 100, THE SYSTEM SHALL clamp to 100 and SHALL still list every
@@ -86,10 +91,12 @@ escalate above what any single signal would.
    once.
 4. WHEN `runScan` finds zero extensions, THE SYSTEM SHALL return a valid `ScanReport` with
    `discovered: 0`, `extensions: []`, zeroed `summary`, and the discovery diagnostics.
-5. WHEN the threat-intel phase throws, THE SYSTEM SHALL catch it, record an `error` diagnostic,
-   emit `THREAT_INTEL_UNKNOWN` (info) for every discovered extension when threat intel was
-   enabled (a failed lookup is never `clean`, per 05 R4), and score from manifest/graph/code
-   findings plus that unknown finding.
+5. WHEN the threat-intel phase throws, is aborted at the enrichment deadline (R8), or
+   otherwise fails, THE SYSTEM SHALL catch it, record an `error` diagnostic (or `warn` when the
+   abort came from the enrichment deadline), emit `THREAT_INTEL_UNKNOWN` (info) for every
+   discovered extension when threat intel was enabled (a failed lookup is never `clean`, per
+   05 R4), and score from manifest/graph/code findings plus that unknown finding — the local
+   scan results are always preserved and the scan never fails because enrichment did.
 6. WHEN `now()` returns an invalid date, THE SYSTEM SHALL still emit a string timestamp (the
    report must never throw on formatting).
 7. WHEN two extensions have the same score and severity, THE SYSTEM SHALL order them by
@@ -115,6 +122,8 @@ escalate above what any single signal would.
 - With intel enabled, `activity.networkRequests` lists the blocklist URL with its purpose and
   status, and `activity.filesWritten` lists only the storage cache path (R15).
 - A `severityThreshold: 'high'` report contains only `high`/`critical` extensions (R10).
+- `activity.filesSkippedLowerBound` is true when any extension's scan stopped at
+  `maxFilesPerExtension` and false when all skips were exact (R15).
 - A throwing scanner is caught and the report still contains the extension (R12).
 - A throwing threat-intel phase yields an `error` diagnostic plus `THREAT_INTEL_UNKNOWN` on
   each extension when intel was enabled, and still produces scored extensions (Failure 5).
@@ -202,9 +211,10 @@ commands."`). Kept in one file so wording is reviewed once.
 
 **Orchestration order** (`runScan`): sequential discovery; manifest + graph findings computed
 in memory (graph diagnostics kept); `scanExtension` run per extension with `config.concurrency`
-bounded in flight; one `enrichExtensions` call for all extensions; raw phase outputs handed to
-`finalizeScan`, which merges findings per installation, scores, applies the threshold, sorts,
-and builds the summary.
+bounded in flight; one `enrichExtensions` call for all extensions under the enrichment deadline
+(R8, Failure 5) — a timeout or failure yields an empty `EnrichResult` plus the unknown findings;
+raw phase outputs handed to `finalizeScan`, which merges findings per installation, scores,
+applies the threshold, sorts, and builds the summary.
 
 **`scanHandler` body (`src/commands.ts`).** Reads `readConfig(...)` from workspace config,
 resolves the threat-intel adapters (`blocklist` adapter always; `isMalicious` adapter only when a
@@ -212,9 +222,11 @@ key exists in `context.secrets`), loads or creates the per-install cache HMAC ke
 `context.secrets` (`extCheckup.cacheKey`), passes `cacheDir: context.globalStorageUri.fsPath`,
 runs the scan, persists the report to `workspaceState`, and calls `showReportHandler`. In 08
 the scan is executed through the isolated runner (`runScanInWorker` in `src/scanRunner.ts`):
-a prepare worker runs discovery/manifest/graph/enrichment, a pool of task workers runs
-`scanExtension` per extension with a hard per-extension timeout, and `finalizeScan` assembles
-the report from the collected results.
+a prepare worker runs discovery/manifest/graph under a hard prepare deadline, an enrich worker
+runs threat intel concurrently with the static scans under its own deadline (a timeout or
+failure degrades to `THREAT_INTEL_UNKNOWN` and keeps the local results), a pool of task workers
+runs `scanExtension` per extension with a hard per-extension timeout, and `finalizeScan`
+assembles the report from the collected results.
 
 ## Current State
 - Nothing exists beyond 01–05. [verified]
@@ -239,6 +251,7 @@ the report from the collected results.
 - `severityThresholdFiltersExtensions` (R10)
 - `throwingScannerIsCaughtAndExtensionStillPresent` (R12, Failure 4–5)
 - `throwingThreatIntelYieldsUnknownAndStillScores` (Failure 5)
+- `enrichDeadlineAbortYieldsUnknownAndKeepsLocalResults` (R8, Failure 5)
 - `emptyRootYieldsValidReport` (Failure 4)
 - High-risk mutants to kill: threshold `>=` vs `>` at each boundary (R3); escalation delta
   computed as `floor` instead of `floor - raw` (R4); duplicate codes summed twice (Failure 3);

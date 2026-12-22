@@ -42,10 +42,13 @@ VSIX with a repeatable release checklist.
    `src/scan.ts`, or `src/report/` is compiled, IT SHALL NOT import `vscode`; a test SHALL read
    those files and fail on a `vscode` import so the core stays worker-safe and unit-testable.
 2. WHEN the `extCheckup.scan` command runs, THE SYSTEM SHALL execute the scan through
-   `runScanInWorker`: a prepare task worker runs discovery, manifest/graph analysis, and
-   enrichment; a pool of at most `config.concurrency` task workers runs `scanExtension` per
-   extension; `{ done, total }` progress is forwarded to a `vscode.window.withProgress`
-   notification; and the extension host stays responsive.
+   `runScanInWorker`: a prepare task worker runs discovery and manifest/graph analysis; a
+   dedicated enrich task worker runs threat-intel/metadata enrichment concurrently with the
+   static scans and under its own deadline (a timeout, crash, or error degrades to
+   `THREAT_INTEL_UNKNOWN` for every discovered extension when intel was enabled and keeps the
+   prepared local results); a pool of at most `config.concurrency` task workers runs
+   `scanExtension` per extension; `{ done, total }` progress is forwarded to a
+   `vscode.window.withProgress` notification; and the extension host stays responsive.
 3. WHEN the user cancels the progress notification, THE SYSTEM SHALL terminate every scan
    worker and show "ExtCheckup: scan cancelled." without an error dialog; WHEN `runScan`
    receives an aborted `signal`, it SHALL stop starting new extension scans and reject with an
@@ -57,8 +60,9 @@ VSIX with a repeatable release checklist.
    user-visible message; a test SHALL assert no `catch {}` / `catch (e) {}` with an empty body
    exists in `src/`.
 6. WHEN the extension runs with default configuration, THE SYSTEM SHALL make zero network
-   requests and SHALL write only under `context.globalStorageUri` (cache) or the configured
-   export directory.
+   requests and SHALL write files only under `context.globalStorageUri` (cache) or the
+   configured export directory; VS Code-managed stores (`workspaceState` for the last report,
+   `SecretStorage` for the per-install cache key) are the only other persistence.
 7. WHEN writing files, THE SYSTEM SHALL write only inside `globalStorageUri` (cache) or
    `exportDirectory` (exports); extension-derived ids SHALL never be used to build write paths.
 8. WHEN a scan completes, a before/after hash+mtimes snapshot of the scanned roots SHALL be
@@ -121,23 +125,33 @@ VSIX with a repeatable release checklist.
     zip container itself may not be byte-identical (timestamps), so the per-file manifest is
     the comparison unit and SHALL be published in the GitHub Release.
 20. WHEN the README "Why trust ExtCheckup?" section is written, IT SHALL state, in a table: reads
-    = extension directories under the discovered roots; writes = `globalStorageUri` cache and
-    the export directory; sends = nothing by default, extension identity only when threat intel
-    is enabled; never = startup activation, executing extension code, writing to extension
-    directories, telemetry, `child_process`/`eval`, remote assets in the webview. It SHALL link
-    the source, the self-scan report, and the release verification steps.
+    = extension directories under the discovered roots plus editor profile `extensions.json`
+    files under user-data directories; writes = `globalStorageUri` cache, the export directory,
+    the last report in `workspaceState`, and the per-install cache key in `SecretStorage`;
+    sends = nothing by default, extension identity only when threat intel is enabled; never =
+    startup activation, executing extension code, writing to extension directories, telemetry,
+    `child_process`/`eval`, remote assets in the webview. It SHALL link the source, the
+    self-scan report, and the release verification steps.
 
 ## Failure Modes & Edge Cases
 1. WHEN a scan task worker crashes or exits non-zero while scanning an extension, THE SYSTEM
    SHALL record an `error` diagnostic naming the extension, keep the findings streamed so far
    for it, spawn a replacement worker, and continue with the remaining extensions; WHEN the
    prepare worker crashes or exits non-zero, THE SYSTEM SHALL show an error notification with a
-   "Show Logs" action and leave the last stored report untouched.
+   "Show Logs" action and leave the last stored report untouched; WHEN the enrich task worker
+   crashes or exits non-zero, THE SYSTEM SHALL record an `error` diagnostic, keep the prepared
+   local results and static scans, emit `THREAT_INTEL_UNKNOWN` for every discovered extension
+   when intel was enabled (06 Failure 5), and continue.
 2. WHEN an extension scan exceeds the per-extension hard timeout (`config.timeoutMs` + 2 s
-   grace), THE SYSTEM SHALL terminate that worker, keep the partial findings streamed so far
-   for that extension, record a `warn` diagnostic, spawn a replacement worker, and continue;
-   WHEN the prepare task exceeds `config.timeoutMs` + 2 s, THE SYSTEM SHALL terminate it and
-   report a timeout error.
+   grace), THE SYSTEM SHALL terminate that worker, construct the extension's partial
+   `ScanResult` from the last `partial` snapshot — findings, accumulated diagnostics, and stats
+   — with `stats.timedOut: true` forced (even when no snapshot was sent: empty findings and
+   diagnostics, zeroed stats, `timedOut: true`), record a `warn` diagnostic, spawn a
+   replacement worker, and continue; WHEN the prepare task (discovery/manifest/graph) exceeds
+   `config.timeoutMs` + 2 s, THE SYSTEM SHALL terminate it and report a timeout error; WHEN the
+   enrich task exceeds its deadline (`2 * config.timeoutMs` + 2 s), THE SYSTEM SHALL terminate
+   it, record a `warn` diagnostic, keep the prepared local results and static scans, and emit
+   `THREAT_INTEL_UNKNOWN` for every discovered extension when intel was enabled.
 3. WHEN `globalStorageUri` is missing or unwritable, THE SYSTEM SHALL create it; if creation
    fails, it SHALL warn and skip caching, and the scan SHALL still return a report.
 4. WHEN the disk is full during export, THE SYSTEM SHALL fail the export with an error
@@ -165,8 +179,11 @@ VSIX with a repeatable release checklist.
 - The boundary test fails if `vscode` is imported in a core module (R1).
 - A scan of the corpus runs in workers; the extension host receives progress and a final
   report; cancelling terminates every worker; a hung extension scan is killed at the hard
-  timeout while completed extensions and the hung extension's streamed partial findings survive
-  (R2, R3, Failure 2).
+  timeout while completed extensions and the hung extension's streamed partial findings and
+  diagnostics survive, with `stats.timedOut: true` (R2, R3, Failure 2).
+- A hung enrich feed is terminated at its deadline while the prepared local results and
+  completed static scans survive, with `THREAT_INTEL_UNKNOWN` on every extension when intel was
+  enabled (R2, Failure 2).
 - Oversize-file and symlink-loop fixtures complete within bounds with diagnostics (R4,
   Failure 5–6).
 - The empty-catch test and self-audit test pass (R5, R17).
@@ -190,10 +207,13 @@ VSIX with a repeatable release checklist.
 // src/scanWorker.ts (worker_threads task worker; imports core modules only)
 type WorkerTask =
   | { type: 'prepare'; options: SerializedScanOptions }
+  | { type: 'enrich'; extensions: readonly InstalledExtension[]; options: SerializedScanOptions }
   | { type: 'scan'; installationKey: string; extension: InstalledExtension; options: ScanOptions };
 type WorkerResponse =
   | { type: 'prepared'; prepared: PreparedScan }
-  | { type: 'partial'; installationKey: string; findings: readonly Finding[]; stats: ScanStats }
+  | { type: 'enriched'; enrich: EnrichResult }
+  | { type: 'partial'; installationKey: string; findings: readonly Finding[];
+      diagnostics: readonly ScanDiagnostic[]; stats: ScanStats }
   | { type: 'scanned'; installationKey: string; result: ScanResult }
   | { type: 'error'; installationKey?: string; message: string };
 
@@ -210,21 +230,30 @@ worker builds `now = () => new Date(iso)`; progress arrives via worker messages,
 callback), plus adapter names (workers construct the blocklist/metadata adapters themselves;
 the cache HMAC key from `SecretStorage` is passed only when threat intel is enabled; no keyed
 feed secret is passed unless configured). `PreparedScan` carries the extensions, roots,
-manifest/graph/intel findings, `EnrichResult`, effective request flags, and diagnostics from
-discovery, manifest/graph, and enrichment. Workers import only core modules — hence R1.
+manifest/graph findings, effective request flags, and diagnostics from discovery and
+manifest/graph analysis. The `enrich` task returns the `EnrichResult`; on failure, timeout, or
+crash the runner synthesizes an empty one plus the `THREAT_INTEL_UNKNOWN` findings. Workers
+import only core modules — hence R1.
 
-**Isolation model.** `runScanInWorker` keeps the extension host responsive and isolates the
-hard per-extension timeout without losing completed work: (1) one task worker runs `prepare`
-(discovery 02, manifest 03, graph 03, enrichment 05); (2) the runner dispatches one `scan`
-task per extension to a pool of at most `config.concurrency` task workers, and each task's
-`onPartial` callback is forwarded as a `partial` message after every file; (3) the runner arms
-a per-task timer at `config.timeoutMs + 2_000` ms — when it fires, it terminates that worker,
-keeps the extension's last `partial` snapshot plus a `warn` diagnostic, spawns a replacement
-worker, and continues with the remaining extensions; (4) a worker crash during a `scan` task is
-handled the same way with an `error` diagnostic; (5) on cancel, every worker is terminated and
-the promise rejects with `AbortError`; (6) the collected phase results are handed to the pure
-`finalizeScan` (06) to build the `ScanReport`. The in-process `runScan` remains the entry point
-for tests and `self-scan.ts`.
+**Isolation model.** `runScanInWorker` keeps the extension host responsive and isolates every
+attacker-influenced phase without losing completed work: (1) one task worker runs `prepare`
+(discovery 02, manifest 03, graph 03) under a hard deadline of `config.timeoutMs + 2_000` ms;
+a prepare crash or timeout is fatal to the scan (Failure 1–2); (2) on `prepared`, the runner
+starts one `enrich` task worker in parallel with the static scans under a hard deadline of
+`2 * config.timeoutMs + 2_000` ms — if it crashes, errors, or exceeds the deadline, the worker
+is terminated and the runner continues with an empty `EnrichResult` plus
+`THREAT_INTEL_UNKNOWN` findings for every discovered extension when intel was enabled, so a
+hung feed can never lose the local report; (3) the runner dispatches one `scan` task per
+extension to a pool of at most `config.concurrency` task workers, and each task's `onPartial`
+callback is forwarded as a `partial` message (findings, diagnostics, stats) after every file;
+(4) the runner arms a per-task timer at `config.timeoutMs + 2_000` ms — when it fires, it
+terminates that worker, keeps the extension's last `partial` snapshot with `stats.timedOut`
+forced to `true` (including when no snapshot arrived), adds a `warn` diagnostic, spawns a
+replacement worker, and continues with the remaining extensions; (5) a worker crash during a
+`scan` task is handled the same way with an `error` diagnostic; (6) on cancel, every worker is
+terminated and the promise rejects with `AbortError`; (7) the collected phase results are handed
+to the pure `finalizeScan` (06) to build the `ScanReport`. The in-process `runScan` remains the
+entry point for tests and `self-scan.ts`.
 
 **Resource guards** live in the owning specs (02/04) and are re-asserted here by fixture tests:
 byte/count caps, per-extension timeout, bounded concurrency, symlink containment, no symlink
@@ -301,6 +330,10 @@ gates except the 10 s oracle bound.
 - `cancelTerminatesWorker` (R3, Acceptance)
 - `hungExtensionKilledAndOthersSurvive` (R2, Failure 2)
 - `partialFindingsSurviveHardKill` (R2, Failure 2)
+- `partialSnapshotKeepsDiagnostics` (R2, Failure 2)
+- `hardKillMarksTimedOutEvenWithoutSnapshot` (Failure 2)
+- `enrichmentTimeoutKeepsLocalReportAndUnknownVerdicts` (R2, Failure 2)
+- `enrichWorkerCrashDegradesToUnknown` (Failure 1)
 - `workerCrashContinuesRemainingExtensions` (Failure 1)
 - `oversizeFileSkippedWithoutReading` (R4, Failure 6)
 - `symlinkLoopTerminates` (Failure 5)
@@ -322,7 +355,9 @@ gates except the 10 s oracle bound.
   (Failure 2); publish workflow losing the tag guard or environment (R14); removing the `vscode`
   boundary check (R1); dropping `worker.terminate()` on cancel (R3); reading an oversize file
   before checking its size (R4); logging evidence text (R9); write-path built from an extension
-  id (R7); publish workflow silently succeeding without a token (R14).
+  id (R7); publish workflow silently succeeding without a token (R14); hard-kill result keeping
+  `timedOut: false` from the last snapshot or dropping its streamed diagnostics (Failure 2);
+  enrichment sharing the prepare deadline so a slow feed discards local results (R2).
 
 ## Constraints
 - Dependencies: all of `01`–`07`. This is the final gate.

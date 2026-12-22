@@ -41,17 +41,24 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
    and SHALL honor the caps in `ScanOptions`.
 2. WHEN a file is larger than `maxFileBytes`, THE SYSTEM SHALL skip it, increment `filesSkipped`,
    set `truncated: true`, record a `warn` diagnostic naming the path, and continue.
-3. WHEN enumerating would exceed `maxFilesPerExtension` or reading would exceed
-   `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop at the cap, increment `filesSkipped` for
-   the candidates left unscanned, set `truncated: true`, record a `warn` diagnostic, and return
-   the findings gathered so far.
+3. WHEN enumeration reaches `maxFilesPerExtension`, THE SYSTEM SHALL stop walking immediately
+   (it SHALL NOT continue enumerating solely to count remaining candidates), add the candidates
+   already observed but left unscanned to `filesSkipped`, set `filesSkippedLowerBound: true`,
+   set `truncated: true`, record a `warn` diagnostic naming the cap, and return the findings
+   gathered so far. WHEN reading would exceed `maxTotalBytesPerExtension`, THE SYSTEM SHALL stop
+   reading at the cap, add the exact number of candidates left unscanned (the candidate list is
+   already complete) to `filesSkipped`, set `truncated: true`, record a `warn` diagnostic, and
+   return the findings gathered so far. Skips observed directly (oversize file, escaping
+   symlink, unreadable entry) SHALL be counted exactly and SHALL NOT set
+   `filesSkippedLowerBound`.
 4. WHEN the elapsed time exceeds `timeoutMs`, THE SYSTEM SHALL stop at the next deadline check
    (before each file, and every 1,000 AST nodes during traversal), set `timedOut: true`, record
    a `warn` diagnostic, and return partial findings. A single synchronous acorn parse cannot be
    interrupted mid-call, so the hard bound is enforced by the runner in `08`: the extension's
-   worker is terminated at `timeoutMs` + 2 s grace and the findings streamed through
-   `ScanOptions.onPartial` (called after each file) are kept for that extension — the soft check
-   makes overruns rare and the hard kill makes them bounded without losing the rest of the scan.
+   worker is terminated at `timeoutMs` + 2 s grace and the findings and diagnostics streamed
+   through `ScanOptions.onPartial` (called after each file) are kept for that extension — the
+   soft check makes overruns rare and the hard kill makes them bounded without losing the rest
+   of the scan.
 5. WHEN a candidate file's `realpath` is not under `ext.installDir`'s `realpath`, THE SYSTEM
    SHALL skip it with a `warn` diagnostic (symlink containment; TM-10).
 6. WHEN a JS file parses with acorn, THE SYSTEM SHALL run the AST rules; WHEN parsing fails,
@@ -118,8 +125,9 @@ cannot read (minified/obfuscated code is exactly where a fallback matters).
 - An unparseable obfuscated fixture still yields `EVAL`/`BASE64_BLOB`/`INVISIBLE_UNICODE` via
   fallback (R6).
 - A file over `maxFileBytes`, a tree over `maxFilesPerExtension`, and a slow fixture each set
-  the matching stat/diagnostic and still terminate; the oversize file increments
-  `filesSkipped` (R2–R4).
+  the matching stat/diagnostic and still terminate; the oversize file increments `filesSkipped`
+  exactly; the file-count cap stops enumeration, counts only observed candidates, and sets
+  `filesSkippedLowerBound: true` (R2–R4).
 - A file with no JS and no `mainEntry` yields `filesScanned: 0`; a non-JS `mainEntry` is
   scanned as text (R10, Failure 8).
 - A symlinked file outside the root is skipped (R5).
@@ -148,12 +156,14 @@ export interface ScanOptions {
    *  partial findings if the worker must be terminated on the hard timeout. */
   readonly onPartial?: (snapshot: {
     readonly findings: readonly Finding[];
+    readonly diagnostics: readonly ScanDiagnostic[];
     readonly stats: ScanStats;
   }) => void;
 }
 export interface ScanStats {
   readonly filesScanned: number;
-  readonly filesSkipped: number;  // over maxFileBytes, unreadable, escaping, or cap-truncated
+  readonly filesSkipped: number;  // exact for observed skips; lower bound if filesSkippedLowerBound
+  readonly filesSkippedLowerBound: boolean; // true when enumeration stopped at maxFilesPerExtension
   readonly bytesScanned: number;
   readonly truncated: boolean;
   readonly timedOut: boolean;
@@ -247,6 +257,9 @@ results). The hard bound for a single uninterruptible parse is the worker termin
 - `unparseableBundleFallsBackToTextRules` (R6)
 - `oversizedFileSkippedAndMarkedTruncated` (R2)
 - `fileCountCapTruncatesWithDiagnostic` (R3)
+- `fileCountCapStopsEnumeratingAndMarksLowerBound` (R3)
+- `totalBytesCapCountsExactSkipped` (R3)
+- `partialSnapshotIncludesDiagnostics` (R4, 08)
 - `timeoutReturnsPartialWithTimedOut` (R4)
 - `symlinkOutsideRootSkipped` (R5)
 - `cleanFixtureYieldsNoHighFindings` (R8)
