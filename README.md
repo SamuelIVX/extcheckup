@@ -9,12 +9,7 @@ Windsurf, Antigravity, Insiders, Server), reads each extension's manifest and bu
 and produces a plain-English risk report — what each extension can do, why it got its score, and
 what the scan itself read, wrote, or sent.
 
-> **Status: released (`v0.1.0`).** Available on the
-> [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup)
-> and on [GitHub Releases](https://github.com/SamuelIVX/extcheckup/releases/tag/v0.1.0) with
-> build-provenance attestation, SHA-256 checksums, and a self-scan report. Design documents live
-> in [`docs/specs/`](docs/specs/README.md) and the threat model in
-> [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
+Available on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup) and on [GitHub Releases](https://github.com/SamuelIVX/extcheckup/releases).
 
 ## The problem
 
@@ -151,14 +146,6 @@ The full threat model — including what ExtCheckup cannot protect itself from �
 
 ## Usage
 
-Install **`samuelivx.extcheckup`** from the VS Code Extensions view (or download the VSIX from
-[GitHub Releases](https://github.com/SamuelIVX/extcheckup/releases/latest)).
-
-- **Commands:**
-  - `ExtCheckup: Scan Installed Extensions` (`extCheckup.scan`)
-  - `ExtCheckup: Show Last Report` (`extCheckup.showReport`)
-  - `ExtCheckup: Export Report` (`extCheckup.exportReport`, Markdown or JSON)
-  - `ExtCheckup: Show Logs` (`extCheckup.showLogs`)
 - **Settings (all machine-scoped):**
   - `extCheckup.roots` — extra extension directories to scan.
   - `extCheckup.threatIntel.enabled` — master network switch (default `false`).
@@ -172,34 +159,3 @@ Install **`samuelivx.extcheckup`** from the VS Code Extensions view (or download
   - `extCheckup.export.directory` — default export folder.
 - **Requirements:** VS Code 1.85 or newer (or a compatible fork). No account, no API key, no
   telemetry.
-
-## Prior art
-
-Other extension auditors exist (checked December 2026): Nifty Extension Audit, ExtGuard Audit,
-Extension Security Inspector, extcheck, and ShieldX, most with low install counts. ExtCheckup's
-bet is depth: cross-fork inventory, manifest plus dependency-graph analysis, AST-based static
-scanning with evidence, explainable scoring with combination escalation, and verifiable
-provenance of the tool itself.
-
-## Development
-
-All 8 design specs ([`docs/specs/`](docs/specs/README.md)) are implemented and covered by
-automated checks. Requires Node 22:
-
-```bash
-npm ci
-npm run typecheck
-npm run lint
-npm test          # builds bundles via pretest, then runs Vitest
-npm run package   # builds dist/ and packages extcheckup-<version>.vsix
-npm run self-scan -- --vsix extcheckup-<version>.vsix
-npm run verify-release -- --vsix extcheckup-<version>.vsix --ref HEAD
-```
-
-Releases are published exclusively by [`.github/workflows/publish.yml`](.github/workflows/publish.yml)
-via VS Code Marketplace Trusted Publishing (OIDC). See [`docs/RELEASE.md`](docs/RELEASE.md) and
-[`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
-
-## License
-
-[MIT](LICENSE)
