@@ -1,5 +1,13 @@
 # ExtCheckup
 
+[![CI](https://github.com/SamuelIVX/extcheckup/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/SamuelIVX/extcheckup/actions/workflows/codeql.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/codeql.yml)
+[![Gitleaks](https://github.com/SamuelIVX/extcheckup/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/gitleaks.yml)
+[![SBOM](https://github.com/SamuelIVX/extcheckup/actions/workflows/sbom.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/sbom.yml)
+[![Publish Release](https://github.com/SamuelIVX/extcheckup/actions/workflows/publish.yml/badge.svg)](https://github.com/SamuelIVX/extcheckup/actions/workflows/publish.yml)
+[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/samuelivx.extcheckup?label=Marketplace)](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Audit the editor extensions already installed on your machine — read-only, offline-first, and
 without ever executing a line of their code.**
 
