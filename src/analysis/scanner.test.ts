@@ -273,6 +273,80 @@ describe('Spec 04 — fallback, caps, containment, safety', () => {
     expect(res.findings.some((f) => f.code === 'CHILD_PROCESS')).toBe(true);
   });
 
+  it('shadowingParamHoistingVarAndReassignmentHandled', async () => {
+    // Parameter shadows outer child_process binding -> no CHILD_PROCESS.
+    const shadowed = makeFixtureExt({
+      'index.js':
+        'const cp = require("child_process"); function f(cp) { cp.exec("x"); } f({ exec() {} });',
+    });
+    expect((await scanExtension(shadowed, DEFAULT_SCAN_OPTIONS)).findings).toEqual([]);
+
+    // Reassignment invalidates outer binding -> no CHILD_PROCESS.
+    const reassigned = makeFixtureExt({
+      'index.js': 'let cp = require("child_process"); cp = other; cp.exec("x");',
+    });
+    expect((await scanExtension(reassigned, DEFAULT_SCAN_OPTIONS)).findings).toEqual([]);
+
+    // Nested function referencing later const binding in same scope -> detects CHILD_PROCESS.
+    const hoistedRef = makeFixtureExt({
+      'index.js':
+        'function run() { cp.exec("whoami"); } const cp = require("child_process"); run();',
+    });
+    expect(
+      (await scanExtension(hoistedRef, DEFAULT_SCAN_OPTIONS)).findings.some(
+        (f) => f.code === 'CHILD_PROCESS',
+      ),
+    ).toBe(true);
+
+    // `var` inside a block escapes to function/program scope -> detects CHILD_PROCESS.
+    const blockVar = makeFixtureExt({
+      'index.js': '{ var cp = require("child_process"); } cp.exec("x");',
+    });
+    expect(
+      (await scanExtension(blockVar, DEFAULT_SCAN_OPTIONS)).findings.some(
+        (f) => f.code === 'CHILD_PROCESS',
+      ),
+    ).toBe(true);
+  });
+
+  it('fallbackCoversFsWriteAndDynamicImportAndAggregatesUnicodeCount', async () => {
+    const ext = makeFixtureExt(
+      {
+        'entry.ts': 'fs.rm("x"); import(getName()); import("static-pkg");',
+        'u1.js': `const a = "${String.fromCodePoint(0xe0001)}";`,
+        'u2.js': `const b = "${String.fromCodePoint(0xe0002)}";`,
+      },
+      'entry.ts',
+    );
+    const res = await scanExtension(ext, DEFAULT_SCAN_OPTIONS);
+    expect(res.findings.some((f) => f.code === 'FS_WRITE')).toBe(true);
+    expect(res.findings.some((f) => f.code === 'DYNAMIC_REQUIRE')).toBe(true);
+    const unicode = res.findings.find((f) => f.code === 'INVISIBLE_UNICODE');
+    expect(unicode?.detail).toContain('matched 2 files/occurrences');
+  });
+
+  it('globalLexicographicOrderSelectsSubdirBeforeRootZ', async () => {
+    const ext = makeFixtureExt({
+      'a/index.js': 'eval("from-a");',
+      'z.js': 'fetch("https://example.com");',
+    });
+    const res = await scanExtension(ext, {
+      ...DEFAULT_SCAN_OPTIONS,
+      maxFilesPerExtension: 1,
+    });
+    expect(res.findings.map((f) => f.code)).toEqual(['EVAL']);
+  });
+
+  it('astRedactsCredentialAssignmentLineEvidence', async () => {
+    const ext = makeFixtureExt({
+      'index.js': 'const token = eval("abc");',
+    });
+    const res = await scanExtension(ext, DEFAULT_SCAN_OPTIONS);
+    expect(res.findings.find((f) => f.code === 'EVAL')?.evidence).toBe(
+      '[redacted: sensitive line]',
+    );
+  });
+
   it('unicodeCountsAllJsLineTerminators', () => {
     const tag = String.fromCodePoint(0xe0001);
     expect(detectInvisibleUnicode(`const a = 1;\rconst b = "${tag}";`)?.line).toBe(2);

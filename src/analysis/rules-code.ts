@@ -4,7 +4,7 @@
  */
 
 import type { Finding, FindingCode, Severity } from '../types';
-import { sanitizeEvidence } from './evidence';
+import { isCredentialAssignmentLine, sanitizeEvidence } from './evidence';
 import { sortFindings } from './rules-manifest';
 
 export const CODE_RULE_META: Readonly<
@@ -185,14 +185,13 @@ const TEXT_FALLBACK_RULES: readonly TextFallbackRule[] = [
   },
   {
     code: 'FS_WRITE',
-    pattern:
-      /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|unlink|unlinkSync|rename|renameSync|copyFile|chmod|mkdir|rmdir)\s*\(/g,
+    pattern: new RegExp(`\\b(?:${[...FS_WRITE_METHODS].join('|')})\\s*\\(`, 'g'),
     structural: (m) => `${m}…)`,
   },
   {
     code: 'DYNAMIC_REQUIRE',
-    pattern: /\brequire\s*\(\s*[^"'`)\s]/g,
-    structural: 'require(…)',
+    pattern: /\b(?:require|import)\s*\(\s*[^"'`)\s]/g,
+    structural: (m) => (m.startsWith('import') ? 'import(…)' : 'require(…)'),
   },
 ];
 
@@ -202,23 +201,37 @@ const SENSITIVE_TEXT_RE = /["'`]([^"'`\n]{1,200})["'`]/g;
 /**
  * Linear-time text-fallback matcher used when acorn cannot parse a file or for
  * non-JS `mainEntry` files. Renders structural evidence only (never raw literals).
+ *
+ * @returns `true` if `deadlineMs` was reached before finishing all lines.
  */
 export function runTextFallbackRules(
   text: string,
   relPath: string,
   record: (match: CodeMatch) => void,
-): void {
+  deadlineMs?: number,
+): boolean {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
+    if (deadlineMs !== undefined && i % 256 === 0 && performance.now() >= deadlineMs) {
+      return true;
+    }
     const lineText = lines[i] ?? '';
     const lineNo = i + 1;
+    // Compute credential-assignment status once per line to avoid O(N^2) rescanning.
+    const sensitiveLine = isCredentialAssignmentLine(lineText);
 
     for (const rule of TEXT_FALLBACK_RULES) {
       rule.pattern.lastIndex = 0;
       let m: RegExpExecArray | null = rule.pattern.exec(lineText);
       while (m !== null) {
-        const raw = typeof rule.structural === 'function' ? rule.structural(m[0]) : rule.structural;
-        const evidence = raw !== undefined ? sanitizeEvidence(raw, rule.code, lineText) : undefined;
+        let evidence: string | undefined;
+        if (sensitiveLine) {
+          evidence = '[redacted: sensitive line]';
+        } else {
+          const raw =
+            typeof rule.structural === 'function' ? rule.structural(m[0]) : rule.structural;
+          evidence = raw !== undefined ? sanitizeEvidence(raw, rule.code) : undefined;
+        }
         record({
           code: rule.code,
           file: relPath,
@@ -236,7 +249,7 @@ export function runTextFallbackRules(
         code: 'BASE64_BLOB',
         file: relPath,
         line: lineNo,
-        evidence: '"[redacted]"',
+        evidence: sensitiveLine ? '[redacted: sensitive line]' : '"[redacted]"',
       });
       b64 = BASE64_TEXT_RE.exec(lineText);
     }
@@ -258,12 +271,13 @@ export function runTextFallbackRules(
           code: 'HARDCODED_IP',
           file: relPath,
           line: lineNo,
-          evidence: '"…"',
+          evidence: sensitiveLine ? '[redacted: sensitive line]' : '"…"',
         });
       }
       lit = SENSITIVE_TEXT_RE.exec(lineText);
     }
   }
+  return false;
 }
 
 interface AggregatedEntry {
@@ -301,9 +315,11 @@ export function aggregateCodeMatches(matches: readonly CodeMatch[]): Finding[] {
   for (const entry of byCode.values()) {
     const meta = CODE_RULE_META[entry.code];
     if (!meta) continue;
+    const countSuffix = entry.count === 1 ? '' : ` (matched ${entry.count} files/occurrences)`;
     const detail =
-      entry.firstDetailOverride ??
-      `Matched ${entry.code} ${entry.count} time${entry.count === 1 ? '' : 's'} (first seen at ${entry.firstFile}:${entry.firstLine}).`;
+      entry.firstDetailOverride !== undefined
+        ? `${entry.firstDetailOverride}${countSuffix}`
+        : `Matched ${entry.code} ${entry.count} time${entry.count === 1 ? '' : 's'} (first seen at ${entry.firstFile}:${entry.firstLine}).`;
     findings.push({
       code: entry.code,
       severity: meta.severity,

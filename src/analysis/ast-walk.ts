@@ -1,12 +1,13 @@
 /**
  * Iterative, deadline-bounded AST walker for acorn ESTree output.
  *
- * Tracks `require()` and `import` module bindings so aliased calls such as
- * `const cp = require('child_process'); cp.exec(...)` are detected. Renders
- * structural evidence only — literal contents are replaced with `…`.
+ * Tracks lexical binding scopes (including hoisting, `var` function scoping,
+ * parameter/local shadowing, and reassignment invalidation) so aliased calls
+ * like `const cp = require('child_process'); cp.exec(...)` are resolved
+ * accurately. Renders structural evidence only and redacts credential lines.
  */
 
-import { sanitizeEvidence } from './evidence';
+import { isCredentialAssignmentLine, sanitizeEvidence } from './evidence';
 import {
   CHILD_PROCESS_METHODS,
   type CodeMatch,
@@ -36,16 +37,32 @@ interface AstNode {
 const DEADLINE_CHECK_INTERVAL = 1_000;
 const MAX_FORMAT_DEPTH = 12;
 
-const SCOPE_NODE_TYPES = new Set([
+const FUNCTION_SCOPE_TYPES = new Set([
   'Program',
-  'BlockStatement',
   'FunctionDeclaration',
   'FunctionExpression',
   'ArrowFunctionExpression',
+]);
+
+const BLOCK_SCOPE_TYPES = new Set([
+  'BlockStatement',
   'ForStatement',
   'ForInStatement',
   'ForOfStatement',
   'CatchClause',
+]);
+
+const BRANCH_NODE_TYPES = new Set([
+  'IfStatement',
+  'ConditionalExpression',
+  'SwitchStatement',
+  'LogicalExpression',
+  'TryStatement',
+  'ForStatement',
+  'ForInStatement',
+  'ForOfStatement',
+  'WhileStatement',
+  'DoWhileStatement',
 ]);
 
 const TRACKED_MODULES = new Set([
@@ -125,36 +142,38 @@ function formatStructuralNode(node: unknown, depth = 0): string {
   return '…';
 }
 
-interface BindingMaps {
-  readonly namespaces: Map<string, string>;
-  readonly named: Map<string, { readonly module: string; readonly exported: string }>;
+type Binding =
+  | { readonly kind: 'namespace'; readonly module: string }
+  | { readonly kind: 'named'; readonly module: string; readonly exported: string }
+  | { readonly kind: 'shadow' };
+
+interface ScopeFrame {
+  readonly isFunctionScope: boolean;
+  readonly bindings: Map<string, Binding>;
 }
 
-function recordRequireBindings(id: unknown, moduleName: string, bindings: BindingMaps): void {
-  if (!isAstNode(id)) return;
-  if (id.type === 'Identifier' && typeof id.name === 'string') {
-    bindings.namespaces.set(id.name, moduleName);
-    return;
+function targetVarScope(scopes: readonly ScopeFrame[]): ScopeFrame | undefined {
+  for (let i = scopes.length - 1; i >= 0; i--) {
+    const frame = scopes[i];
+    if (frame?.isFunctionScope) return frame;
   }
-  if (id.type === 'ObjectPattern' && Array.isArray(id.properties)) {
-    for (const prop of id.properties) {
-      if (!isAstNode(prop) || prop.type !== 'Property') continue;
-      const key = prop.key;
-      const value = prop.value;
-      const exported =
-        isAstNode(key) && key.type === 'Identifier' && typeof key.name === 'string'
-          ? key.name
-          : staticStringValue(key);
-      if (
-        exported &&
-        isAstNode(value) &&
-        value.type === 'Identifier' &&
-        typeof value.name === 'string'
-      ) {
-        bindings.named.set(value.name, { module: moduleName, exported });
-      }
-    }
+  return scopes[0];
+}
+
+function lookupBinding(scopes: readonly ScopeFrame[], name: string): Binding | undefined {
+  for (let i = scopes.length - 1; i >= 0; i--) {
+    const found = scopes[i]?.bindings.get(name);
+    if (found !== undefined) return found;
   }
+  return undefined;
+}
+
+function findOwningScope(scopes: readonly ScopeFrame[], name: string): ScopeFrame | undefined {
+  for (let i = scopes.length - 1; i >= 0; i--) {
+    const frame = scopes[i];
+    if (frame?.bindings.has(name)) return frame;
+  }
+  return undefined;
 }
 
 function extractRequireModule(init: unknown): string | null {
@@ -171,23 +190,234 @@ function extractRequireModule(init: unknown): string | null {
   return TRACKED_MODULES.has(normalized) ? normalized : null;
 }
 
-function lookupNamespace(scopes: readonly BindingMaps[], name: string): string | undefined {
-  for (let i = scopes.length - 1; i >= 0; i--) {
-    const found = scopes[i]?.namespaces.get(name);
-    if (found !== undefined) return found;
+function collectPatternNames(pattern: unknown, out: string[]): void {
+  if (!isAstNode(pattern)) return;
+  if (pattern.type === 'Identifier' && typeof pattern.name === 'string') {
+    out.push(pattern.name);
+    return;
   }
-  return undefined;
+  if (pattern.type === 'AssignmentPattern') {
+    collectPatternNames(pattern.left, out);
+    return;
+  }
+  if (pattern.type === 'RestElement') {
+    collectPatternNames(pattern.argument, out);
+    return;
+  }
+  if (pattern.type === 'ArrayPattern' && Array.isArray(pattern.elements)) {
+    for (const el of pattern.elements) {
+      collectPatternNames(el, out);
+    }
+    return;
+  }
+  if (pattern.type === 'ObjectPattern' && Array.isArray(pattern.properties)) {
+    for (const prop of pattern.properties) {
+      if (!isAstNode(prop)) continue;
+      if (prop.type === 'RestElement') {
+        collectPatternNames(prop.argument, out);
+      } else if (prop.type === 'Property') {
+        collectPatternNames(prop.value, out);
+      }
+    }
+  }
 }
 
-function lookupNamed(
-  scopes: readonly BindingMaps[],
-  name: string,
-): { readonly module: string; readonly exported: string } | undefined {
-  for (let i = scopes.length - 1; i >= 0; i--) {
-    const found = scopes[i]?.named.get(name);
-    if (found !== undefined) return found;
+function bindRequirePattern(id: unknown, moduleName: string, scope: ScopeFrame): void {
+  if (!isAstNode(id)) return;
+  if (id.type === 'Identifier' && typeof id.name === 'string') {
+    scope.bindings.set(id.name, { kind: 'namespace', module: moduleName });
+    return;
   }
-  return undefined;
+  if (id.type === 'ObjectPattern' && Array.isArray(id.properties)) {
+    for (const prop of id.properties) {
+      if (!isAstNode(prop)) continue;
+      if (prop.type === 'RestElement') {
+        const names: string[] = [];
+        collectPatternNames(prop.argument, names);
+        for (const n of names) scope.bindings.set(n, { kind: 'shadow' });
+        continue;
+      }
+      if (prop.type !== 'Property') continue;
+      const key = prop.key;
+      const value = prop.value;
+      const exported =
+        isAstNode(key) && key.type === 'Identifier' && typeof key.name === 'string'
+          ? key.name
+          : staticStringValue(key);
+      if (
+        exported &&
+        isAstNode(value) &&
+        value.type === 'Identifier' &&
+        typeof value.name === 'string'
+      ) {
+        scope.bindings.set(value.name, { kind: 'named', module: moduleName, exported });
+      } else {
+        const names: string[] = [];
+        collectPatternNames(value, names);
+        for (const n of names) scope.bindings.set(n, { kind: 'shadow' });
+      }
+    }
+    return;
+  }
+  const names: string[] = [];
+  collectPatternNames(id, names);
+  for (const n of names) scope.bindings.set(n, { kind: 'shadow' });
+}
+
+function bindShadowPattern(id: unknown, scope: ScopeFrame): void {
+  const names: string[] = [];
+  collectPatternNames(id, names);
+  for (const n of names) {
+    scope.bindings.set(n, { kind: 'shadow' });
+  }
+}
+
+function registerVariableDeclaration(
+  decl: AstNode,
+  lexicalScope: ScopeFrame,
+  scopes: readonly ScopeFrame[],
+): void {
+  const kind = decl.kind;
+  const target = kind === 'var' ? (targetVarScope(scopes) ?? lexicalScope) : lexicalScope;
+  if (!Array.isArray(decl.declarations)) return;
+  for (const item of decl.declarations) {
+    if (!isAstNode(item) || item.type !== 'VariableDeclarator') continue;
+    const mod = extractRequireModule(item.init);
+    if (mod) {
+      bindRequirePattern(item.id, mod, target);
+    } else {
+      bindShadowPattern(item.id, target);
+    }
+  }
+}
+
+function registerImportDeclaration(decl: AstNode, scope: ScopeFrame): void {
+  if (!Array.isArray(decl.specifiers)) return;
+  const source = staticStringValue(decl.source);
+  const mod = source ? normalizeModuleName(source) : null;
+  const isTracked = mod !== null && TRACKED_MODULES.has(mod);
+
+  for (const spec of decl.specifiers) {
+    if (!isAstNode(spec)) continue;
+    const local = spec.local;
+    if (!isAstNode(local) || local.type !== 'Identifier' || typeof local.name !== 'string') {
+      continue;
+    }
+    if (!isTracked || mod === null) {
+      scope.bindings.set(local.name, { kind: 'shadow' });
+      continue;
+    }
+    if (spec.type === 'ImportDefaultSpecifier' || spec.type === 'ImportNamespaceSpecifier') {
+      scope.bindings.set(local.name, { kind: 'namespace', module: mod });
+    } else if (spec.type === 'ImportSpecifier') {
+      const imported = spec.imported;
+      const exported =
+        isAstNode(imported) && imported.type === 'Identifier' && typeof imported.name === 'string'
+          ? imported.name
+          : staticStringValue(imported);
+      if (exported) {
+        scope.bindings.set(local.name, { kind: 'named', module: mod, exported });
+      } else {
+        scope.bindings.set(local.name, { kind: 'shadow' });
+      }
+    }
+  }
+}
+
+/**
+ * Pre-collect hoisted imports, direct declarations, function parameters, and
+ * `var` bindings (placed into the enclosing function/program scope) before
+ * analyzing nested function bodies.
+ */
+function precollectScopeBindings(
+  scopeNode: AstNode,
+  lexicalScope: ScopeFrame,
+  scopes: readonly ScopeFrame[],
+): void {
+  if (
+    scopeNode.type === 'FunctionDeclaration' ||
+    scopeNode.type === 'FunctionExpression' ||
+    scopeNode.type === 'ArrowFunctionExpression'
+  ) {
+    if (
+      isAstNode(scopeNode.id) &&
+      scopeNode.id.type === 'Identifier' &&
+      typeof scopeNode.id.name === 'string'
+    ) {
+      lexicalScope.bindings.set(scopeNode.id.name, { kind: 'shadow' });
+    }
+    if (Array.isArray(scopeNode.params)) {
+      for (const param of scopeNode.params) {
+        bindShadowPattern(param, lexicalScope);
+      }
+    }
+  } else if (scopeNode.type === 'CatchClause' && isAstNode(scopeNode.param)) {
+    bindShadowPattern(scopeNode.param, lexicalScope);
+  } else if (
+    (scopeNode.type === 'ForStatement' ||
+      scopeNode.type === 'ForInStatement' ||
+      scopeNode.type === 'ForOfStatement') &&
+    isAstNode(scopeNode.init ?? scopeNode.left)
+  ) {
+    const header = scopeNode.init ?? scopeNode.left;
+    if (isAstNode(header) && header.type === 'VariableDeclaration') {
+      registerVariableDeclaration(header, lexicalScope, scopes);
+    }
+  }
+
+  const bodyList = Array.isArray(scopeNode.body) ? scopeNode.body : null;
+  if (bodyList) {
+    for (const stmt of bodyList) {
+      if (!isAstNode(stmt)) continue;
+      if (stmt.type === 'ImportDeclaration') {
+        registerImportDeclaration(stmt, lexicalScope);
+      } else if (stmt.type === 'VariableDeclaration') {
+        registerVariableDeclaration(stmt, lexicalScope, scopes);
+      } else if (stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') {
+        if (
+          isAstNode(stmt.id) &&
+          stmt.id.type === 'Identifier' &&
+          typeof stmt.id.name === 'string'
+        ) {
+          lexicalScope.bindings.set(stmt.id.name, { kind: 'shadow' });
+        }
+      }
+    }
+  }
+
+  // Hoist `var` declarations from nested blocks inside this function/program scope.
+  if (lexicalScope.isFunctionScope) {
+    const scanStack: AstNode[] = [];
+    const direct = collectDirectChildNodes(scopeNode);
+    for (const child of direct) {
+      if (
+        child.type !== 'FunctionDeclaration' &&
+        child.type !== 'FunctionExpression' &&
+        child.type !== 'ArrowFunctionExpression'
+      ) {
+        scanStack.push(child);
+      }
+    }
+    const seen = new WeakSet<object>();
+    while (scanStack.length > 0) {
+      const node = scanStack.pop();
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+        registerVariableDeclaration(node, lexicalScope, scopes);
+      }
+      if (
+        node.type === 'FunctionDeclaration' ||
+        node.type === 'FunctionExpression' ||
+        node.type === 'ArrowFunctionExpression'
+      ) {
+        continue;
+      }
+      for (const child of collectDirectChildNodes(node)) {
+        scanStack.push(child);
+      }
+    }
+  }
 }
 
 function collectDirectChildNodes(node: AstNode): AstNode[] {
@@ -205,23 +435,37 @@ function collectDirectChildNodes(node: AstNode): AstNode[] {
 }
 
 /**
- * Walk a parsed acorn AST in source order with lexical binding scopes and
- * structural evidence. Checks `deadlineMs` every 1,000 visited nodes and
- * throws `DeadlineExceeded` when the monotonic clock reaches the deadline.
+ * Walk a parsed acorn AST in source order with lexical binding scopes,
+ * hoisting, shadowing, reassignment invalidation, and structural evidence.
+ * Checks `deadlineMs` every 1,000 visited nodes and throws `DeadlineExceeded`
+ * when the monotonic clock reaches the deadline.
  */
 export function walkAst(
   program: unknown,
   relPath: string,
   deadlineMs: number,
   record: (match: CodeMatch) => void,
+  sourceLines?: readonly string[],
 ): void {
   if (!isAstNode(program)) return;
 
   type StackEntry =
-    { readonly kind: 'enter'; readonly node: AstNode } | { readonly kind: 'exitScope' };
+    | { readonly kind: 'enter'; readonly node: AstNode; readonly branchDepth: number }
+    | { readonly kind: 'exitScope' };
 
-  const scopes: BindingMaps[] = [{ namespaces: new Map(), named: new Map() }];
-  const stack: StackEntry[] = [{ kind: 'enter', node: program }];
+  const sensitiveLineCache = new Map<number, boolean>();
+  const isLineSensitive = (lineNo: number): boolean => {
+    if (!sourceLines) return false;
+    const cached = sensitiveLineCache.get(lineNo);
+    if (cached !== undefined) return cached;
+    const lineText = sourceLines[lineNo - 1] ?? '';
+    const sensitive = isCredentialAssignmentLine(lineText);
+    sensitiveLineCache.set(lineNo, sensitive);
+    return sensitive;
+  };
+
+  const scopes: ScopeFrame[] = [];
+  const stack: StackEntry[] = [{ kind: 'enter', node: program, branchDepth: 0 }];
   const visited = new WeakSet<object>();
   let nodesVisited = 0;
 
@@ -236,62 +480,47 @@ export function walkAst(
       continue;
     }
 
-    const { node } = entry;
+    const { node, branchDepth } = entry;
     if (visited.has(node)) continue;
     visited.add(node);
     nodesVisited++;
 
-    const currentScope = scopes[scopes.length - 1];
-    if (currentScope) {
-      if (node.type === 'ImportDeclaration') {
-        const source = staticStringValue(node.source);
-        if (source) {
-          const mod = normalizeModuleName(source);
-          if (TRACKED_MODULES.has(mod) && Array.isArray(node.specifiers)) {
-            for (const spec of node.specifiers) {
-              if (!isAstNode(spec)) continue;
-              const local = spec.local;
-              if (
-                !isAstNode(local) ||
-                local.type !== 'Identifier' ||
-                typeof local.name !== 'string'
-              ) {
-                continue;
-              }
-              if (
-                spec.type === 'ImportDefaultSpecifier' ||
-                spec.type === 'ImportNamespaceSpecifier'
-              ) {
-                currentScope.namespaces.set(local.name, mod);
-              } else if (spec.type === 'ImportSpecifier') {
-                const imported = spec.imported;
-                const exported =
-                  isAstNode(imported) &&
-                  imported.type === 'Identifier' &&
-                  typeof imported.name === 'string'
-                    ? imported.name
-                    : staticStringValue(imported);
-                if (exported) {
-                  currentScope.named.set(local.name, { module: mod, exported });
-                }
-              }
-            }
-          }
-        }
-      } else if (node.type === 'VariableDeclarator') {
-        const mod = extractRequireModule(node.init);
-        if (mod) {
-          recordRequireBindings(node.id, mod, currentScope);
-        }
-      }
+    const isFnScope = FUNCTION_SCOPE_TYPES.has(node.type);
+    const isBlockScope = BLOCK_SCOPE_TYPES.has(node.type);
+    if (isFnScope || isBlockScope) {
+      const frame: ScopeFrame = { isFunctionScope: isFnScope, bindings: new Map() };
+      scopes.push(frame);
+      stack.push({ kind: 'exitScope' });
+      precollectScopeBindings(node, frame, scopes);
     }
 
     const line = getLine(node);
 
+    // Invalidate tracked module aliases on unconditional reassignment (`=`).
+    if (
+      node.type === 'AssignmentExpression' &&
+      node.operator === '=' &&
+      branchDepth === 0 &&
+      isAstNode(node.left) &&
+      node.left.type === 'Identifier' &&
+      typeof node.left.name === 'string'
+    ) {
+      const owner = findOwningScope(scopes, node.left.name);
+      if (owner) {
+        const reassignedMod = extractRequireModule(node.right);
+        owner.bindings.set(
+          node.left.name,
+          reassignedMod ? { kind: 'namespace', module: reassignedMod } : { kind: 'shadow' },
+        );
+      }
+    }
+
     if (node.type === 'CallExpression' || node.type === 'NewExpression') {
       const callee = node.callee;
       const args = Array.isArray(node.arguments) ? node.arguments : [];
-      const structural = sanitizeEvidence(formatStructuralNode(node));
+      const structural = isLineSensitive(line)
+        ? '[redacted: sensitive line]'
+        : sanitizeEvidence(formatStructuralNode(node));
 
       if (isAstNode(callee) && callee.type === 'Identifier' && typeof callee.name === 'string') {
         const name = callee.name;
@@ -300,27 +529,26 @@ export function walkAst(
         } else if (name === 'Function') {
           record({ code: 'NEW_FUNCTION', file: relPath, line, evidence: structural });
         } else if (name === 'require' && args.length > 0 && staticStringValue(args[0]) === null) {
-          record({ code: 'DYNAMIC_REQUIRE', file: relPath, line, evidence: 'require(…)' });
+          record({
+            code: 'DYNAMIC_REQUIRE',
+            file: relPath,
+            line,
+            evidence: isLineSensitive(line) ? '[redacted: sensitive line]' : 'require(…)',
+          });
         } else if (name === 'fetch' || name === 'WebSocket') {
           record({ code: 'NETWORK_REQUEST', file: relPath, line, evidence: structural });
         }
 
-        const namedBinding = lookupNamed(scopes, name);
-        if (namedBinding) {
-          if (
-            namedBinding.module === 'child_process' &&
-            CHILD_PROCESS_METHODS.has(namedBinding.exported)
-          ) {
+        const binding = lookupBinding(scopes, name);
+        if (binding?.kind === 'named') {
+          if (binding.module === 'child_process' && CHILD_PROCESS_METHODS.has(binding.exported)) {
             record({ code: 'CHILD_PROCESS', file: relPath, line, evidence: structural });
           } else if (
-            (namedBinding.module === 'fs' || namedBinding.module === 'fs/promises') &&
-            FS_WRITE_METHODS.has(namedBinding.exported)
+            (binding.module === 'fs' || binding.module === 'fs/promises') &&
+            FS_WRITE_METHODS.has(binding.exported)
           ) {
             record({ code: 'FS_WRITE', file: relPath, line, evidence: structural });
-          } else if (
-            namedBinding.module === 'crypto' &&
-            CRYPTO_DECRYPT_METHODS.has(namedBinding.exported)
-          ) {
+          } else if (binding.module === 'crypto' && CRYPTO_DECRYPT_METHODS.has(binding.exported)) {
             record({
               code: 'CRYPTO_DECRYPT',
               file: relPath,
@@ -328,13 +556,13 @@ export function walkAst(
               evidence: '[redacted: sensitive line]',
             });
           } else if (
-            (namedBinding.module === 'http' || namedBinding.module === 'https') &&
-            HTTP_NETWORK_METHODS.has(namedBinding.exported)
+            (binding.module === 'http' || binding.module === 'https') &&
+            HTTP_NETWORK_METHODS.has(binding.exported)
           ) {
             record({ code: 'NETWORK_REQUEST', file: relPath, line, evidence: structural });
           } else if (
-            (namedBinding.module === 'net' || namedBinding.module === 'tls') &&
-            SOCKET_CONNECT_METHODS.has(namedBinding.exported)
+            (binding.module === 'net' || binding.module === 'tls') &&
+            SOCKET_CONNECT_METHODS.has(binding.exported)
           ) {
             record({ code: 'NETWORK_REQUEST', file: relPath, line, evidence: structural });
           }
@@ -346,7 +574,13 @@ export function walkAst(
           isAstNode(obj) && obj.type === 'Identifier' && typeof obj.name === 'string'
             ? obj.name
             : null;
-        const mod = objName ? lookupNamespace(scopes, objName) : extractRequireModule(obj);
+        let mod: string | null | undefined;
+        if (objName) {
+          const binding = lookupBinding(scopes, objName);
+          mod = binding?.kind === 'namespace' ? binding.module : undefined;
+        } else {
+          mod = extractRequireModule(obj);
+        }
 
         if (objName === 'WebAssembly' && prop && WASM_METHODS.has(prop)) {
           record({ code: 'WASM_INSTANTIATE', file: relPath, line, evidence: structural });
@@ -358,7 +592,14 @@ export function walkAst(
         ) {
           const payload = staticStringValue(args[0]);
           if (payload && payload.length >= 128) {
-            record({ code: 'BASE64_BLOB', file: relPath, line, evidence: 'Buffer.from("…", "…")' });
+            record({
+              code: 'BASE64_BLOB',
+              file: relPath,
+              line,
+              evidence: isLineSensitive(line)
+                ? '[redacted: sensitive line]'
+                : 'Buffer.from("…", "…")',
+            });
           }
         } else if (mod === 'child_process' && prop && CHILD_PROCESS_METHODS.has(prop)) {
           record({ code: 'CHILD_PROCESS', file: relPath, line, evidence: structural });
@@ -405,7 +646,7 @@ export function walkAst(
           code: 'DYNAMIC_REQUIRE',
           file: relPath,
           line,
-          evidence: 'import(…)',
+          evidence: isLineSensitive(line) ? '[redacted: sensitive line]' : 'import(…)',
         });
       }
     } else if (node.type === 'Literal' && typeof node.value === 'string') {
@@ -423,7 +664,7 @@ export function walkAst(
           code: 'HARDCODED_IP',
           file: relPath,
           line,
-          evidence: '"…"',
+          evidence: isLineSensitive(line) ? '[redacted: sensitive line]' : '"…"',
         });
       }
       if (isBase64Blob(value)) {
@@ -431,23 +672,18 @@ export function walkAst(
           code: 'BASE64_BLOB',
           file: relPath,
           line,
-          evidence: '"[redacted]"',
+          evidence: isLineSensitive(line) ? '[redacted: sensitive line]' : '"[redacted]"',
         });
       }
     }
 
-    const entersScope = SCOPE_NODE_TYPES.has(node.type);
-    if (entersScope) {
-      scopes.push({ namespaces: new Map(), named: new Map() });
-      stack.push({ kind: 'exitScope' });
-    }
-
-    // Push children in reverse source order so the LIFO stack visits earlier nodes first.
+    const nextBranchDepth = BRANCH_NODE_TYPES.has(node.type) ? branchDepth + 1 : branchDepth;
     const children = collectDirectChildNodes(node);
+    // Push children in reverse source order so the LIFO stack visits earlier nodes first.
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i];
       if (child) {
-        stack.push({ kind: 'enter', node: child });
+        stack.push({ kind: 'enter', node: child, branchDepth: nextBranchDepth });
       }
     }
   }

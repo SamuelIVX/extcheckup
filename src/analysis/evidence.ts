@@ -49,6 +49,14 @@ export function maskLiteralContents(snippet: string): string {
 }
 
 /**
+ * Return `true` when `line` matches a credential-assignment pattern whose
+ * evidence must be redacted entirely.
+ */
+export function isCredentialAssignmentLine(line: string): boolean {
+  return CREDENTIAL_ASSIGNMENT_RE.test(line);
+}
+
+/**
  * SECURITY: Sanitize an evidence snippet for safe display and storage.
  *
  * Redacts credential-assignment lines and sensitive-path/crypto rules entirely,
@@ -64,8 +72,8 @@ export function sanitizeEvidence(raw: string, code?: FindingCode, lineContext?: 
     return '[redacted: sensitive line]';
   }
   if (
-    CREDENTIAL_ASSIGNMENT_RE.test(raw) ||
-    (lineContext !== undefined && CREDENTIAL_ASSIGNMENT_RE.test(lineContext))
+    isCredentialAssignmentLine(raw) ||
+    (lineContext !== undefined && isCredentialAssignmentLine(lineContext))
   ) {
     return '[redacted: sensitive line]';
   }

@@ -6,8 +6,8 @@
  * Never executes, requires, or imports scanned code.
  */
 
-import type { Dirent } from 'node:fs';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { type Dirent, constants as fsConstants, type Stats } from 'node:fs';
+import { type FileHandle, open, readdir, realpath } from 'node:fs/promises';
 import { extname, join, relative } from 'node:path';
 import * as acorn from 'acorn';
 import { isInside } from '../inventory/manifest';
@@ -109,9 +109,14 @@ async function enumerateCandidates(
     }
   }
 
-  const dirsToVisit: string[] = [installDirReal];
+  const worklist: { readonly path: string; readonly isDir: boolean }[] = [
+    { path: installDirReal, isDir: true },
+  ];
 
-  while (dirsToVisit.length > 0 && !skippedLowerBound) {
+  // Unified DFS worklist pops the lexicographically smallest file or directory
+  // next so candidate selection strictly follows global path order
+  // (e.g. `a/index.js` is selected before `z.js` under maxFilesPerExtension).
+  while (worklist.length > 0 && !skippedLowerBound) {
     if (performance.now() >= deadlineMs) {
       timedOut = true;
       truncated = true;
@@ -122,51 +127,13 @@ async function enumerateCandidates(
       });
       break;
     }
-    const dir = dirsToVisit.shift();
-    if (!dir) break;
+    const item = worklist.pop();
+    if (!item) break;
 
-    let dirents: Dirent[];
-    try {
-      dirents = await readdir(dir, { withFileTypes: true });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      diagnostics.push({
-        level: 'warn',
-        message: `Could not read directory during scan: ${message}`,
-        path: dir,
-      });
-      continue;
-    }
-
-    dirents.sort((a, b) => compareStrings(a.name, b.name));
-
-    for (const dirent of dirents) {
-      const fullPath = join(dir, dirent.name);
-      if (dirent.isDirectory()) {
-        if (files.length >= maxFiles) {
-          skippedLowerBound = true;
-          truncated = true;
-          diagnostics.push({
-            level: 'warn',
-            message: `Stopped enumerating files at maxFilesPerExtension (${maxFiles}).`,
-            path: installDirReal,
-          });
-          break;
-        }
-        dirsToVisit.push(fullPath);
+    if (!item.isDir) {
+      if (seen.has(item.path)) {
         continue;
       }
-
-      if (!dirent.isFile() && !dirent.isSymbolicLink()) {
-        continue;
-      }
-      if (!isJsFile(dirent.name)) {
-        continue;
-      }
-      if (seen.has(fullPath)) {
-        continue;
-      }
-
       if (files.length >= maxFiles) {
         observedSkips++;
         skippedLowerBound = true;
@@ -178,13 +145,83 @@ async function enumerateCandidates(
         });
         break;
       }
+      files.push(item.path);
+      seen.add(item.path);
+      continue;
+    }
 
-      files.push(fullPath);
-      seen.add(fullPath);
+    if (files.length >= maxFiles) {
+      skippedLowerBound = true;
+      truncated = true;
+      diagnostics.push({
+        level: 'warn',
+        message: `Stopped enumerating files at maxFilesPerExtension (${maxFiles}).`,
+        path: installDirReal,
+      });
+      break;
+    }
+
+    let dirents: Dirent[];
+    try {
+      dirents = await readdir(item.path, { withFileTypes: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Could not read directory during scan: ${message}`,
+        path: item.path,
+      });
+      continue;
+    }
+
+    dirents.sort((a, b) => compareStrings(a.name, b.name));
+
+    // Push in reverse order so the lexicographically smallest entry pops next.
+    for (let i = dirents.length - 1; i >= 0; i--) {
+      const dirent = dirents[i];
+      if (!dirent) continue;
+      const fullPath = join(item.path, dirent.name);
+      if (dirent.isDirectory()) {
+        worklist.push({ path: fullPath, isDir: true });
+      } else if ((dirent.isFile() || dirent.isSymbolicLink()) && isJsFile(dirent.name)) {
+        worklist.push({ path: fullPath, isDir: false });
+      }
     }
   }
 
   return { files, observedSkips, skippedLowerBound, truncated, timedOut };
+}
+
+async function readHandleBounded(
+  handle: FileHandle,
+  limitBytes: number,
+): Promise<{ readonly ok: true; readonly buffer: Buffer } | { readonly ok: false }> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, Math.max(1, limitBytes + 1));
+
+  while (true) {
+    const remaining = limitBytes + 1 - total;
+    if (remaining <= 0) {
+      return { ok: false };
+    }
+    const toRead = Math.min(chunkSize, remaining);
+    const chunk = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(chunk, 0, toRead, null);
+    if (bytesRead === 0) {
+      break;
+    }
+    total += bytesRead;
+    if (total > limitBytes) {
+      return { ok: false };
+    }
+    chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
+  }
+
+  return {
+    ok: true,
+    buffer: chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks, total),
+  };
 }
 
 /**
@@ -303,10 +340,29 @@ export async function scanExtension(
     }
 
     const relPath = relative(installDirReal, fileReal).replaceAll('\\', '/');
+    const remainingBudget = options.maxTotalBytesPerExtension - bytesRead;
+    const readLimit = Math.min(options.maxFileBytes, remainingBudget);
 
-    let fileSize: number;
+    let handle: FileHandle;
     try {
-      const fileStat = await stat(fileReal);
+      // O_NOFOLLOW prevents following a final-component symlink swapped in after realpath().
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      handle = await open(fileReal, flags);
+    } catch (err) {
+      filesSkipped++;
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Could not open file during scan: ${message}`,
+        path: relPath,
+      });
+      emitPartial();
+      continue;
+    }
+
+    let rawBuffer: Buffer;
+    try {
+      const fileStat: Stats = await handle.stat();
       if (!fileStat.isFile()) {
         filesSkipped++;
         diagnostics.push({
@@ -317,46 +373,42 @@ export async function scanExtension(
         emitPartial();
         continue;
       }
-      fileSize = fileStat.size;
-    } catch (err) {
-      filesSkipped++;
-      const message = err instanceof Error ? err.message : String(err);
-      diagnostics.push({
-        level: 'warn',
-        message: `Could not stat file during scan: ${message}`,
-        path: fileReal,
-      });
-      emitPartial();
-      continue;
-    }
+      if (fileStat.size > options.maxFileBytes) {
+        filesSkipped++;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Skipping file larger than maxFileBytes (${options.maxFileBytes}): ${fileStat.size} bytes.`,
+          path: relPath,
+        });
+        emitPartial();
+        continue;
+      }
+      if (fileStat.size > remainingBudget) {
+        const remaining = enumerated.files.length - i;
+        filesSkipped += remaining;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Stopped scanning at maxTotalBytesPerExtension (${options.maxTotalBytesPerExtension}); ${remaining} file(s) left unscanned.`,
+          path: installDirReal,
+        });
+        break;
+      }
 
-    if (fileSize > options.maxFileBytes) {
-      filesSkipped++;
-      truncated = true;
-      diagnostics.push({
-        level: 'warn',
-        message: `Skipping file larger than maxFileBytes (${options.maxFileBytes}): ${fileSize} bytes.`,
-        path: relPath,
-      });
-      emitPartial();
-      continue;
-    }
-
-    if (bytesRead + fileSize > options.maxTotalBytesPerExtension) {
-      const remaining = enumerated.files.length - i;
-      filesSkipped += remaining;
-      truncated = true;
-      diagnostics.push({
-        level: 'warn',
-        message: `Stopped scanning at maxTotalBytesPerExtension (${options.maxTotalBytesPerExtension}); ${remaining} file(s) left unscanned.`,
-        path: installDirReal,
-      });
-      break;
-    }
-
-    let rawBuffer: Buffer;
-    try {
-      rawBuffer = await readFile(fileReal);
+      const bounded = await readHandleBounded(handle, readLimit);
+      if (!bounded.ok) {
+        filesSkipped++;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Skipping file that grew past byte budget (${readLimit} bytes) during read.`,
+          path: relPath,
+        });
+        emitPartial();
+        continue;
+      }
+      rawBuffer = bounded.buffer;
     } catch (err) {
       filesSkipped++;
       const message = err instanceof Error ? err.message : String(err);
@@ -367,6 +419,8 @@ export async function scanExtension(
       });
       emitPartial();
       continue;
+    } finally {
+      await handle.close();
     }
 
     const text = new TextDecoder('utf-8', { fatal: false }).decode(rawBuffer);
@@ -393,7 +447,18 @@ export async function scanExtension(
     };
 
     if (!isJsFile(relPath)) {
-      runTextFallbackRules(text, relPath, record);
+      const hitFallbackDeadline = runTextFallbackRules(text, relPath, record, deadlineMs);
+      if (hitFallbackDeadline) {
+        timedOut = true;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Scan timed out after ${options.timeoutMs} ms during text fallback; returning partial findings.`,
+          path: relPath,
+        });
+        emitPartial();
+        break;
+      }
       emitPartial();
       continue;
     }
@@ -421,12 +486,24 @@ export async function scanExtension(
         message: `acorn failed to parse "${relPath}"; ran text-fallback heuristics.`,
         path: relPath,
       });
-      runTextFallbackRules(text, relPath, record);
+      const hitFallbackDeadline = runTextFallbackRules(text, relPath, record, deadlineMs);
+      if (hitFallbackDeadline) {
+        timedOut = true;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Scan timed out after ${options.timeoutMs} ms during text fallback; returning partial findings.`,
+          path: relPath,
+        });
+        emitPartial();
+        break;
+      }
     }
 
     if (parsedOk) {
+      const sourceLines = text.split(/\r\n|\r|\n|\u2028|\u2029/);
       try {
-        walkAst(ast, relPath, deadlineMs, record);
+        walkAst(ast, relPath, deadlineMs, record, sourceLines);
       } catch (err) {
         if (err instanceof DeadlineExceeded) {
           timedOut = true;
