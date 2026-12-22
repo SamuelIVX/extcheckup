@@ -271,4 +271,32 @@ describe('Spec 08 — runtime guarantees & worker isolation', () => {
     expect(report.extensions[0]?.findings.some((f) => f.code === 'KNOWN_MALICIOUS')).toBe(true);
     expect(progress).toEqual([[1, 1]]);
   });
+
+  it('builtBundlesHaveNoUnbundledNpmRequires', () => {
+    const allowedNonBuiltin = new Set(['vscode']);
+    const builtins = new Set([
+      'crypto',
+      'fs',
+      'fs/promises',
+      'os',
+      'path',
+      'worker_threads',
+      'node:crypto',
+      'node:fs',
+      'node:fs/promises',
+      'node:os',
+      'node:path',
+      'node:worker_threads',
+    ]);
+    for (const bundle of ['extension.js', 'scanWorker.js']) {
+      const content = readFileSync(resolve(REPO_ROOT, 'dist', bundle), 'utf8');
+      const matches = content.matchAll(/\brequire\("([^"]+)"\)/g);
+      for (const m of matches) {
+        const spec = m[1];
+        if (!spec) continue;
+        const ok = builtins.has(spec) || (bundle === 'extension.js' && allowedNonBuiltin.has(spec));
+        expect(ok, `Unexpected external require("${spec}") in dist/${bundle}`).toBe(true);
+      }
+    }
+  });
 });

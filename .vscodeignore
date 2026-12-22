@@ -12,6 +12,7 @@ release-manifest.json
 tsconfig*.json
 biome.json
 vitest.config.*
+tsup.config.*
 **/*.test.ts
 **/*.map
 coverage/**
