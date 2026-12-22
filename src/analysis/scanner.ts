@@ -1,0 +1,549 @@
+/**
+ * Static, read-only code scanner for installed VS Code extension bundles.
+ *
+ * Parses `.js`, `.mjs`, and `.cjs` files with acorn and falls back to
+ * linear-time text rules when parsing fails or for non-JS `mainEntry` files.
+ * Never executes, requires, or imports scanned code.
+ */
+
+import { type Dirent, constants as fsConstants, type Stats } from 'node:fs';
+import { type FileHandle, open, readdir, realpath } from 'node:fs/promises';
+import { extname, join, relative } from 'node:path';
+import * as acorn from 'acorn';
+import { isInside } from '../inventory/manifest';
+import type { Finding, InstalledExtension, ScanDiagnostic } from '../types';
+import { DeadlineExceeded, walkAst } from './ast-walk';
+import { aggregateCodeMatches, type CodeMatch, runTextFallbackRules } from './rules-code';
+import { detectInvisibleUnicode } from './unicode';
+
+export interface ScanOptions {
+  readonly maxFileBytes: number;
+  readonly maxFilesPerExtension: number;
+  readonly maxTotalBytesPerExtension: number;
+  readonly timeoutMs: number;
+  readonly concurrency: number;
+  readonly onPartial?: (snapshot: {
+    readonly findings: readonly Finding[];
+    readonly diagnostics: readonly ScanDiagnostic[];
+    readonly stats: ScanStats;
+  }) => void;
+}
+
+export interface ScanStats {
+  readonly filesRead: number;
+  readonly filesSkipped: number;
+  readonly filesSkippedLowerBound: boolean;
+  readonly bytesRead: number;
+  readonly truncated: boolean;
+  readonly timedOut: boolean;
+}
+
+export interface ScanResult {
+  readonly findings: readonly Finding[];
+  readonly diagnostics: readonly ScanDiagnostic[];
+  readonly stats: ScanStats;
+}
+
+const JS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
+
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function isJsFile(filePath: string): boolean {
+  return JS_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+function tryParseAcorn(source: string): unknown {
+  try {
+    return acorn.parse(source, {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+      locations: true,
+      allowHashBang: true,
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return acorn.parse(source, {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+      locations: true,
+      allowHashBang: true,
+      allowReturnOutsideFunction: true,
+    });
+  }
+}
+
+interface EnumeratedCandidates {
+  readonly files: string[];
+  readonly observedSkips: number;
+  readonly skippedLowerBound: boolean;
+  readonly truncated: boolean;
+  readonly timedOut: boolean;
+}
+
+async function enumerateCandidates(
+  ext: InstalledExtension,
+  installDirReal: string,
+  maxFiles: number,
+  deadlineMs: number,
+  diagnostics: ScanDiagnostic[],
+): Promise<EnumeratedCandidates> {
+  const files: string[] = [];
+  const seen = new Set<string>();
+  let observedSkips = 0;
+  let skippedLowerBound = false;
+  let truncated = false;
+  let timedOut = false;
+
+  if (ext.mainEntry !== null) {
+    if (maxFiles > 0) {
+      files.push(ext.mainEntry);
+      seen.add(ext.mainEntry);
+    } else {
+      observedSkips++;
+      skippedLowerBound = true;
+      truncated = true;
+    }
+  }
+
+  const worklist: { readonly path: string; readonly isDir: boolean }[] = [
+    { path: installDirReal, isDir: true },
+  ];
+
+  // Unified DFS worklist pops the lexicographically smallest file or directory
+  // next so candidate selection strictly follows global path order
+  // (e.g. `a/index.js` is selected before `z.js` under maxFilesPerExtension).
+  while (worklist.length > 0 && !skippedLowerBound) {
+    if (performance.now() >= deadlineMs) {
+      timedOut = true;
+      truncated = true;
+      diagnostics.push({
+        level: 'warn',
+        message: 'Scan timed out during file enumeration; returning partial findings.',
+        path: installDirReal,
+      });
+      break;
+    }
+    const item = worklist.pop();
+    if (!item) break;
+
+    if (!item.isDir) {
+      if (seen.has(item.path)) {
+        continue;
+      }
+      if (files.length >= maxFiles) {
+        observedSkips++;
+        skippedLowerBound = true;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Stopped enumerating files at maxFilesPerExtension (${maxFiles}).`,
+          path: installDirReal,
+        });
+        break;
+      }
+      files.push(item.path);
+      seen.add(item.path);
+      continue;
+    }
+
+    if (files.length >= maxFiles) {
+      skippedLowerBound = true;
+      truncated = true;
+      diagnostics.push({
+        level: 'warn',
+        message: `Stopped enumerating files at maxFilesPerExtension (${maxFiles}).`,
+        path: installDirReal,
+      });
+      break;
+    }
+
+    let dirents: Dirent[];
+    try {
+      dirents = await readdir(item.path, { withFileTypes: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Could not read directory during scan: ${message}`,
+        path: item.path,
+      });
+      continue;
+    }
+
+    dirents.sort((a, b) => compareStrings(a.name, b.name));
+
+    // Push in reverse order so the lexicographically smallest entry pops next.
+    for (let i = dirents.length - 1; i >= 0; i--) {
+      const dirent = dirents[i];
+      if (!dirent) continue;
+      const fullPath = join(item.path, dirent.name);
+      if (dirent.isDirectory()) {
+        worklist.push({ path: fullPath, isDir: true });
+      } else if ((dirent.isFile() || dirent.isSymbolicLink()) && isJsFile(dirent.name)) {
+        worklist.push({ path: fullPath, isDir: false });
+      }
+    }
+  }
+
+  return { files, observedSkips, skippedLowerBound, truncated, timedOut };
+}
+
+async function readHandleBounded(
+  handle: FileHandle,
+  limitBytes: number,
+): Promise<{ readonly ok: true; readonly buffer: Buffer } | { readonly ok: false }> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, Math.max(1, limitBytes + 1));
+
+  while (true) {
+    const remaining = limitBytes + 1 - total;
+    if (remaining <= 0) {
+      return { ok: false };
+    }
+    const toRead = Math.min(chunkSize, remaining);
+    const chunk = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(chunk, 0, toRead, null);
+    if (bytesRead === 0) {
+      break;
+    }
+    total += bytesRead;
+    if (total > limitBytes) {
+      return { ok: false };
+    }
+    chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
+  }
+
+  return {
+    ok: true,
+    buffer: chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks, total),
+  };
+}
+
+/**
+ * Scan one installed extension's JavaScript bundles without executing any code.
+ *
+ * @param ext - Normalized extension from inventory.
+ * @param options - Resource and wall-clock caps plus optional `onPartial` hook.
+ */
+export async function scanExtension(
+  ext: InstalledExtension,
+  options: ScanOptions,
+): Promise<ScanResult> {
+  const diagnostics: ScanDiagnostic[] = [];
+  const matches: CodeMatch[] = [];
+  const deadlineMs = performance.now() + options.timeoutMs;
+
+  let installDirReal: string;
+  try {
+    installDirReal = await realpath(ext.installDir);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    diagnostics.push({
+      level: 'warn',
+      message: `Could not resolve extension directory for scanning: ${message}`,
+      path: ext.installDir,
+    });
+    return {
+      findings: [],
+      diagnostics,
+      stats: {
+        filesRead: 0,
+        filesSkipped: 0,
+        filesSkippedLowerBound: false,
+        bytesRead: 0,
+        truncated: false,
+        timedOut: false,
+      },
+    };
+  }
+
+  const enumerated = await enumerateCandidates(
+    ext,
+    installDirReal,
+    options.maxFilesPerExtension,
+    deadlineMs,
+    diagnostics,
+  );
+
+  let filesRead = 0;
+  let filesSkipped = enumerated.observedSkips;
+  const filesSkippedLowerBound = enumerated.skippedLowerBound;
+  let bytesRead = 0;
+  let truncated = enumerated.truncated;
+  let timedOut = enumerated.timedOut;
+
+  const emitPartial = (): void => {
+    if (!options.onPartial) return;
+    options.onPartial({
+      findings: aggregateCodeMatches(matches),
+      diagnostics: [...diagnostics],
+      stats: {
+        filesRead,
+        filesSkipped,
+        filesSkippedLowerBound,
+        bytesRead,
+        truncated,
+        timedOut,
+      },
+    });
+  };
+
+  if (timedOut) {
+    emitPartial();
+  }
+
+  for (let i = 0; !timedOut && i < enumerated.files.length; i++) {
+    const candidate = enumerated.files[i];
+    if (!candidate) continue;
+
+    if (performance.now() >= deadlineMs) {
+      timedOut = true;
+      truncated = true;
+      diagnostics.push({
+        level: 'warn',
+        message: `Scan timed out after ${options.timeoutMs} ms; returning partial findings.`,
+        path: installDirReal,
+      });
+      emitPartial();
+      break;
+    }
+
+    let fileReal: string;
+    try {
+      fileReal = await realpath(candidate);
+    } catch (err) {
+      filesSkipped++;
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Skipping unreadable file during scan: ${message}`,
+        path: candidate,
+      });
+      emitPartial();
+      continue;
+    }
+
+    if (!isInside(installDirReal, fileReal)) {
+      filesSkipped++;
+      diagnostics.push({
+        level: 'warn',
+        message: 'Skipping file that resolves outside the extension install directory.',
+        path: candidate,
+      });
+      emitPartial();
+      continue;
+    }
+
+    const relPath = relative(installDirReal, fileReal).replaceAll('\\', '/');
+    const remainingBudget = options.maxTotalBytesPerExtension - bytesRead;
+    const readLimit = Math.min(options.maxFileBytes, remainingBudget);
+
+    let handle: FileHandle;
+    try {
+      // O_NOFOLLOW prevents following a final-component symlink swapped in after realpath().
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      handle = await open(fileReal, flags);
+    } catch (err) {
+      filesSkipped++;
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Could not open file during scan: ${message}`,
+        path: relPath,
+      });
+      emitPartial();
+      continue;
+    }
+
+    let rawBuffer: Buffer;
+    try {
+      const fileStat: Stats = await handle.stat();
+      if (!fileStat.isFile()) {
+        filesSkipped++;
+        diagnostics.push({
+          level: 'warn',
+          message: 'Skipping non-regular file during scan.',
+          path: fileReal,
+        });
+        emitPartial();
+        continue;
+      }
+      if (fileStat.size > options.maxFileBytes) {
+        filesSkipped++;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Skipping file larger than maxFileBytes (${options.maxFileBytes}): ${fileStat.size} bytes.`,
+          path: relPath,
+        });
+        emitPartial();
+        continue;
+      }
+      if (fileStat.size > remainingBudget) {
+        const remaining = enumerated.files.length - i;
+        filesSkipped += remaining;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Stopped scanning at maxTotalBytesPerExtension (${options.maxTotalBytesPerExtension}); ${remaining} file(s) left unscanned.`,
+          path: installDirReal,
+        });
+        break;
+      }
+
+      const bounded = await readHandleBounded(handle, readLimit);
+      if (!bounded.ok) {
+        filesSkipped++;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Skipping file that grew past byte budget (${readLimit} bytes) during read.`,
+          path: relPath,
+        });
+        emitPartial();
+        continue;
+      }
+      rawBuffer = bounded.buffer;
+    } catch (err) {
+      filesSkipped++;
+      const message = err instanceof Error ? err.message : String(err);
+      diagnostics.push({
+        level: 'warn',
+        message: `Could not read file during scan: ${message}`,
+        path: relPath,
+      });
+      emitPartial();
+      continue;
+    } finally {
+      await handle.close();
+    }
+
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(rawBuffer);
+    filesRead++;
+    bytesRead += rawBuffer.length;
+
+    if (text.trim().length === 0) {
+      emitPartial();
+      continue;
+    }
+
+    const unicodeHit = detectInvisibleUnicode(text);
+    if (unicodeHit) {
+      matches.push({
+        code: 'INVISIBLE_UNICODE',
+        file: relPath,
+        line: unicodeHit.line,
+        detailOverride: unicodeHit.summary,
+      });
+    }
+
+    const record = (match: CodeMatch): void => {
+      matches.push(match);
+    };
+
+    if (!isJsFile(relPath)) {
+      const hitFallbackDeadline = runTextFallbackRules(text, relPath, record, deadlineMs);
+      if (hitFallbackDeadline) {
+        timedOut = true;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Scan timed out after ${options.timeoutMs} ms during text fallback; returning partial findings.`,
+          path: relPath,
+        });
+        emitPartial();
+        break;
+      }
+      emitPartial();
+      continue;
+    }
+
+    if (performance.now() >= deadlineMs) {
+      timedOut = true;
+      truncated = true;
+      diagnostics.push({
+        level: 'warn',
+        message: `Scan timed out after ${options.timeoutMs} ms; returning partial findings.`,
+        path: installDirReal,
+      });
+      emitPartial();
+      break;
+    }
+
+    let ast: unknown;
+    let parsedOk = false;
+    try {
+      ast = tryParseAcorn(text);
+      parsedOk = true;
+    } catch {
+      diagnostics.push({
+        level: 'info',
+        message: `acorn failed to parse "${relPath}"; ran text-fallback heuristics.`,
+        path: relPath,
+      });
+      const hitFallbackDeadline = runTextFallbackRules(text, relPath, record, deadlineMs);
+      if (hitFallbackDeadline) {
+        timedOut = true;
+        truncated = true;
+        diagnostics.push({
+          level: 'warn',
+          message: `Scan timed out after ${options.timeoutMs} ms during text fallback; returning partial findings.`,
+          path: relPath,
+        });
+        emitPartial();
+        break;
+      }
+    }
+
+    if (parsedOk) {
+      const sourceLines = text.split(/\r\n|\r|\n|\u2028|\u2029/);
+      try {
+        walkAst(ast, relPath, deadlineMs, record, sourceLines);
+      } catch (err) {
+        if (err instanceof DeadlineExceeded) {
+          timedOut = true;
+          truncated = true;
+          diagnostics.push({
+            level: 'warn',
+            message: `Scan timed out after ${options.timeoutMs} ms during AST walk; returning partial findings.`,
+            path: relPath,
+          });
+          emitPartial();
+          break;
+        }
+        throw err;
+      }
+    }
+
+    emitPartial();
+  }
+
+  if (!timedOut && performance.now() >= deadlineMs) {
+    timedOut = true;
+    truncated = true;
+    diagnostics.push({
+      level: 'warn',
+      message: `Scan timed out after ${options.timeoutMs} ms; returning partial findings.`,
+      path: installDirReal,
+    });
+    emitPartial();
+  }
+
+  return {
+    findings: aggregateCodeMatches(matches),
+    diagnostics,
+    stats: {
+      filesRead,
+      filesSkipped,
+      filesSkippedLowerBound,
+      bytesRead,
+      truncated,
+      timedOut,
+    },
+  };
+}
