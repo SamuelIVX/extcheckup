@@ -9,9 +9,11 @@ Windsurf, Antigravity, Insiders, Server), reads each extension's manifest and bu
 and produces a plain-English risk report — what each extension can do, why it got its score, and
 what the scan itself read, wrote, or sent.
 
-> **Status: early development — not yet released.** There is no Marketplace listing yet and the
-> extension has not been implemented. The sections below describe what it is being built to do.
-> Design documents live in [`docs/specs/`](docs/specs/README.md) and the threat model in
+> **Status: released (`v0.1.0`).** Available on the
+> [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup)
+> and on [GitHub Releases](https://github.com/SamuelIVX/extcheckup/releases/tag/v0.1.0) with
+> build-provenance attestation, SHA-256 checksums, and a self-scan report. Design documents live
+> in [`docs/specs/`](docs/specs/README.md) and the threat model in
 > [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 
 ## The problem
@@ -147,13 +149,16 @@ The full threat model — including what ExtCheckup cannot protect itself from �
   sandbox an extension or re-verify Marketplace package signatures.
 - **VS Code family only.** It does not audit JetBrains, browser, or other editors' extensions.
 
-## Planned usage (v0.1)
+## Usage
 
-Not available yet — this is the intended surface. Once released, install it from the VS Code
-Extensions view (or the VSIX attached to the GitHub Release).
+Install **`samuelivx.extcheckup`** from the VS Code Extensions view (or download the VSIX from
+[GitHub Releases](https://github.com/SamuelIVX/extcheckup/releases/latest)).
 
-- **Commands:** `ExtCheckup: Scan Installed Extensions`, `ExtCheckup: Show Last Report`,
-  `ExtCheckup: Export Report` (Markdown or JSON).
+- **Commands:**
+  - `ExtCheckup: Scan Installed Extensions` (`extCheckup.scan`)
+  - `ExtCheckup: Show Last Report` (`extCheckup.showReport`)
+  - `ExtCheckup: Export Report` (`extCheckup.exportReport`, Markdown or JSON)
+  - `ExtCheckup: Show Logs` (`extCheckup.showLogs`)
 - **Settings (all machine-scoped):**
   - `extCheckup.roots` — extra extension directories to scan.
   - `extCheckup.threatIntel.enabled` — master network switch (default `false`).
@@ -178,8 +183,21 @@ provenance of the tool itself.
 
 ## Development
 
-Implementation has not started. The design baseline lives in
-[`docs/specs/`](docs/specs/README.md) and the threat model in
+All 8 design specs ([`docs/specs/`](docs/specs/README.md)) are implemented and covered by
+automated checks. Requires Node 22:
+
+```bash
+npm ci
+npm run typecheck
+npm run lint
+npm test          # builds bundles via pretest, then runs Vitest
+npm run package   # builds dist/ and packages extcheckup-<version>.vsix
+npm run self-scan -- --vsix extcheckup-<version>.vsix
+npm run verify-release -- --vsix extcheckup-<version>.vsix --ref HEAD
+```
+
+Releases are published exclusively by [`.github/workflows/publish.yml`](.github/workflows/publish.yml)
+via VS Code Marketplace Trusted Publishing (OIDC). See [`docs/RELEASE.md`](docs/RELEASE.md) and
 [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 
 ## License
