@@ -12,6 +12,7 @@ import { readConfig } from './config';
 import { runScan } from './scan';
 import type { ThreatIntelAdapter } from './threat';
 import { createIsMaliciousAdapter } from './threat/ismalicious';
+import type { ScanDiagnostic, ScanReport } from './types';
 import { TOOL_VERSION } from './version';
 
 export const LAST_REPORT_KEY = 'extCheckup.lastReport';
@@ -45,28 +46,42 @@ function readWorkspaceRawConfig(): Record<string, unknown> {
   return raw;
 }
 
-async function getOrCreateCacheKey(context: vscode.ExtensionContext): Promise<Buffer> {
-  const existing = await context.secrets.get(CACHE_KEY_SECRET);
-  if (existing) {
-    const buf = Buffer.from(existing, 'base64');
-    if (buf.length === 32) {
-      return buf;
-    }
+const pendingCacheKeys = new WeakMap<vscode.ExtensionContext, Promise<Buffer>>();
+
+function getOrCreateCacheKey(context: vscode.ExtensionContext): Promise<Buffer> {
+  const inflight = pendingCacheKeys.get(context);
+  if (inflight) {
+    return inflight;
   }
-  const generated = randomBytes(32);
-  await context.secrets.store(CACHE_KEY_SECRET, generated.toString('base64'));
-  return generated;
+  const promise = (async (): Promise<Buffer> => {
+    const existing = await context.secrets.get(CACHE_KEY_SECRET);
+    if (existing) {
+      const buf = Buffer.from(existing, 'base64');
+      if (buf.length === 32) {
+        return buf;
+      }
+    }
+    const generated = randomBytes(32);
+    await context.secrets.store(CACHE_KEY_SECRET, generated.toString('base64'));
+    return generated;
+  })().finally(() => {
+    pendingCacheKeys.delete(context);
+  });
+  pendingCacheKeys.set(context, promise);
+  return promise;
 }
 
 /**
  * Handler for `extCheckup.scan`.
  *
  * Reads machine-scoped settings, resolves optional threat-intel adapters and
- * cache HMAC key only when `threatIntelEnabled` is true, runs `runScan`, saves
- * the report in `workspaceState`, and invokes `showReportHandler`.
+ * cache HMAC key only when `threatIntelEnabled` is true (degrading to local
+ * scan if secret access fails), runs `runScan`, saves the report with config
+ * diagnostics in `workspaceState`, and invokes `showReportHandler`.
  */
 export async function scanHandler(context: vscode.ExtensionContext): Promise<void> {
-  const { config } = readConfig(readWorkspaceRawConfig());
+  const { config, diagnostics: configDiagnostics } = readConfig(readWorkspaceRawConfig());
+  const extraDiagnostics: ScanDiagnostic[] = [...configDiagnostics];
 
   let threatIntel:
     | {
@@ -78,26 +93,39 @@ export async function scanHandler(context: vscode.ExtensionContext): Promise<voi
     | undefined;
 
   if (config.threatIntelEnabled) {
-    const cacheKey = await getOrCreateCacheKey(context);
-    const adapters: ThreatIntelAdapter[] = [];
-    const apiKey = await context.secrets.get(ISMALICIOUS_API_KEY_SECRET);
-    const apiSecret = await context.secrets.get(ISMALICIOUS_API_SECRET_SECRET);
-    if (apiKey && apiSecret) {
-      adapters.push(createIsMaliciousAdapter({ apiKey, apiSecret, timeoutMs: config.timeoutMs }));
+    try {
+      const cacheKey = await getOrCreateCacheKey(context);
+      const adapters: ThreatIntelAdapter[] = [];
+      const apiKey = await context.secrets.get(ISMALICIOUS_API_KEY_SECRET);
+      const apiSecret = await context.secrets.get(ISMALICIOUS_API_SECRET_SECRET);
+      if (apiKey && apiSecret) {
+        adapters.push(createIsMaliciousAdapter({ apiKey, apiSecret, timeoutMs: config.timeoutMs }));
+      }
+      threatIntel = {
+        adapters,
+        metadataAdapter: null,
+        cacheDir: context.globalStorageUri.fsPath,
+        cacheKey,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      extraDiagnostics.push({
+        level: 'warn',
+        message: `Threat-intel enrichment unavailable (secret storage error); running local scan only: ${message}`,
+      });
     }
-    threatIntel = {
-      adapters,
-      metadataAdapter: null,
-      cacheDir: context.globalStorageUri.fsPath,
-      cacheKey,
-    };
   }
 
-  const report = await runScan({
+  const rawReport = await runScan({
     config,
     toolVersion: TOOL_VERSION,
     threatIntel,
   });
+
+  const report: ScanReport =
+    extraDiagnostics.length > 0
+      ? { ...rawReport, diagnostics: [...extraDiagnostics, ...rawReport.diagnostics] }
+      : rawReport;
 
   await context.workspaceState.update(LAST_REPORT_KEY, report);
   await showReportHandler(context);

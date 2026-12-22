@@ -405,4 +405,70 @@ describe('Spec 06 — finalizeScan & runScan', () => {
       spy.mockRestore();
     }
   });
+
+  it('secretAccessFailureDegradesToLocalScanWithDiagnostic', async () => {
+    const vscodeMod = await import('vscode');
+    const getConfigSpy = vi.mocked(vscodeMod.workspace.getConfiguration).mockReturnValue({
+      get: (key: string) => {
+        if (key === 'threatIntel.enabled') return true;
+        if (key === 'scan.timeoutMs') return -5;
+        return undefined;
+      },
+    } as unknown as vscode.WorkspaceConfiguration);
+
+    const scanMod = await import('../scan');
+    const runScanSpy = vi.spyOn(scanMod, 'runScan').mockResolvedValueOnce({
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      toolVersion: 'test',
+      roots: [],
+      discovered: 0,
+      extensions: [],
+      summary: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+      activity: {
+        filesRead: 0,
+        filesSkipped: 0,
+        filesSkippedLowerBound: false,
+        bytesRead: 0,
+        networkRequests: [],
+        filesWritten: [],
+        threatIntelRequested: false,
+        metadataRequested: false,
+      },
+      diagnostics: [],
+    });
+
+    const saved: { report?: unknown } = {};
+    const ctx = {
+      subscriptions: [],
+      globalStorageUri: { fsPath: makeTempDir() },
+      workspaceState: {
+        get: () => undefined,
+        update: async (_key: string, value: unknown) => {
+          saved.report = value;
+        },
+        keys: () => [],
+      },
+      secrets: {
+        get: vi.fn(async () => {
+          throw new Error('keychain locked');
+        }),
+        store: vi.fn(async () => undefined),
+        delete: vi.fn(async () => undefined),
+      },
+    } as unknown as vscode.ExtensionContext;
+
+    try {
+      await scanHandler(ctx);
+      expect(runScanSpy).toHaveBeenCalledTimes(1);
+      expect(runScanSpy.mock.calls[0]?.[0]?.threatIntel).toBeUndefined();
+      const diagnostics = (saved.report as { diagnostics: { message: string }[] }).diagnostics;
+      expect(diagnostics.some((d) => d.message.includes('extCheckup.scan.timeoutMs'))).toBe(true);
+      expect(diagnostics.some((d) => d.message.includes('keychain locked'))).toBe(true);
+    } finally {
+      runScanSpy.mockRestore();
+      getConfigSpy.mockReturnValue({
+        get: () => undefined,
+      } as unknown as vscode.WorkspaceConfiguration);
+    }
+  });
 });

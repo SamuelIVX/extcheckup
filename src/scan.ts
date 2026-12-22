@@ -189,7 +189,8 @@ function createEnrichDeadline(
   readonly cleanup: () => void;
 } {
   const controller = new AbortController();
-  const deadlineMs = 2 * timeoutMs + 2_000;
+  const MAX_TIMER_DELAY_MS = 2_147_483_647;
+  const deadlineMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(1, 2 * timeoutMs + 2_000));
   const timer = setTimeout(() => {
     controller.abort(new DOMException('Enrichment deadline exceeded', 'TimeoutError'));
   }, deadlineMs);
@@ -263,6 +264,13 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
         maxTotalBytesPerExtension: config.maxTotalBytesPerExtension,
         timeoutMs: config.timeoutMs,
         concurrency: config.concurrency,
+        onPartial: (snapshot) => {
+          codeResults.set(ext.installationKey, {
+            findings: snapshot.findings,
+            diagnostics: snapshot.diagnostics,
+            stats: snapshot.stats,
+          });
+        },
       });
       codeResults.set(ext.installationKey, result);
     } catch (err) {
@@ -313,6 +321,11 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
             const written = commitCache(payload, ti.cacheDir, ti.cacheKey);
             if (written) {
               cachePath = written;
+            } else {
+              diagnostics.push({
+                level: 'warn',
+                message: `Failed to commit threat-intel cache under "${ti.cacheDir}".`,
+              });
             }
           },
         },
