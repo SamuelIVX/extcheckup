@@ -33,10 +33,20 @@ import { createMarketplaceMetadataAdapter, evaluateMetadataFindings } from './me
 
 export { type CachePayload, commitCache };
 
+export interface AdapterTelemetry {
+  readonly requests: NetworkRequest[];
+  readonly diagnostics: ScanDiagnostic[];
+  readonly onAttempt?: () => void;
+}
+
 export interface ThreatIntelAdapter {
   readonly name: string;
   /** Checks identity only. Must never receive source. */
-  check(extensions: readonly ExtensionId[], signal: AbortSignal): Promise<ThreatMatch[]>;
+  check(
+    extensions: readonly ExtensionId[],
+    signal: AbortSignal,
+    telemetry?: AdapterTelemetry,
+  ): Promise<ThreatMatch[]>;
 }
 
 export interface MarketplaceMetadataAdapter {
@@ -44,6 +54,7 @@ export interface MarketplaceMetadataAdapter {
   fetchMetadata(
     extensions: readonly ExtensionId[],
     signal: AbortSignal,
+    telemetry?: AdapterTelemetry,
   ): Promise<MarketplaceMetadata[]>;
 }
 
@@ -242,17 +253,17 @@ export async function enrichExtensions(
     }
   };
 
-  // 1. Default blocklist (used when no custom adapters replace it, or alongside them if desired).
+  // 1. Default blocklist ALWAYS runs alongside any optional adapters (max 2 in flight).
   const blocklistMatchesUrl =
     cachedBlocklist !== null && cachedBlocklist.url === options.blocklistUrl;
   const blocklistFresh =
     blocklistMatchesUrl && isCacheFresh(cachedBlocklist.fetchedAt, BLOCKLIST_TTL_MS, now);
 
-  let blocklistIds: ReadonlySet<string> | null = null;
-  let blocklistStaleIds: ReadonlySet<string> | null = null;
-  let blocklistOk = false;
+  const runBlocklistTask = async (): Promise<void> => {
+    let blocklistIds: ReadonlySet<string> | null = null;
+    let blocklistStaleIds: ReadonlySet<string> | null = null;
+    let blocklistOk = false;
 
-  if (adapters.length === 0) {
     if (blocklistFresh && cachedBlocklist) {
       blocklistIds = new Set(cachedBlocklist.ids.map((id) => id.toLowerCase()));
       blocklistOk = true;
@@ -296,7 +307,7 @@ export async function enrichExtensions(
       const joined = dotJoinedId(id);
       if (blocklistOk && blocklistIds) {
         const listed = blocklistIds.has(joined);
-        pushMatch(key, {
+        const match: ThreatMatch = {
           extension: id,
           verdict: listed ? 'malicious' : 'clean',
           source: 'blocklist',
@@ -304,7 +315,19 @@ export async function enrichExtensions(
             ? { reference: options.blocklistUrl }
             : {}),
           fetchedAt: nextBlocklist.fetchedAt,
-        });
+        };
+        pushMatch(key, match);
+        if (listed && !settledKeys.has(key)) {
+          addFinding(findingsRaw, key, {
+            code: 'KNOWN_MALICIOUS',
+            severity: 'critical',
+            title: 'Listed on malicious-extension threat feed',
+            detail: `Extension ${id.publisher}.${id.name}@${id.version} matched malicious verdict from blocklist.`,
+            source: 'threat-intel',
+            ...(match.reference ? { reference: match.reference } : {}),
+          });
+          settledKeys.add(key);
+        }
       } else if (blocklistStaleIds?.has(joined)) {
         diagnostics.push({
           level: 'warn',
@@ -317,6 +340,17 @@ export async function enrichExtensions(
           ...(isValidHttpsUrl(options.blocklistUrl) ? { reference: options.blocklistUrl } : {}),
           fetchedAt: cachedBlocklist?.fetchedAt ?? now.toISOString(),
         });
+        if (!settledKeys.has(key)) {
+          addFinding(findingsRaw, key, {
+            code: 'KNOWN_MALICIOUS',
+            severity: 'critical',
+            title: 'Listed on malicious-extension threat feed',
+            detail: `Extension ${id.publisher}.${id.name}@${id.version} matched stale malicious verdict from blocklist.`,
+            source: 'threat-intel',
+            ...(isValidHttpsUrl(options.blocklistUrl) ? { reference: options.blocklistUrl } : {}),
+          });
+          settledKeys.add(key);
+        }
       } else {
         pushMatch(key, {
           extension: id,
@@ -326,9 +360,13 @@ export async function enrichExtensions(
         });
       }
     }
-  } else {
-    // 2. Custom/injected ThreatIntelAdapters (max 2 in flight).
-    await runWithConcurrency(adapters, 2, async (adapter) => {
+    emitPartial();
+  };
+
+  const telemetry: AdapterTelemetry = { requests, diagnostics, onAttempt: emitPartial };
+  const feedTasks: readonly (() => Promise<void>)[] = [
+    runBlocklistTask,
+    ...adapters.map((adapter) => async (): Promise<void> => {
       if (options.signal?.aborted) {
         for (const [key, id] of uniqueEntries) {
           pushMatch(key, {
@@ -343,7 +381,7 @@ export async function enrichExtensions(
       const combined = createAbortSignal(options.timeoutMs, options.signal);
       try {
         const results = await raceWithAbort(
-          adapter.check(uniqueIds, combined.signal),
+          adapter.check(uniqueIds, combined.signal, telemetry),
           combined.signal,
         );
         const byKey = new Map<string, ThreatMatch>();
@@ -400,8 +438,10 @@ export async function enrichExtensions(
         combined.cleanup();
         emitPartial();
       }
-    });
-  }
+    }),
+  ];
+
+  await runWithConcurrency(feedTasks, 2, async (task) => task());
 
   // Merge verdicts per extension and emit findings.
   const allMatches: ThreatMatch[] = [];
@@ -464,7 +504,7 @@ export async function enrichExtensions(
       const combined = createAbortSignal(options.timeoutMs, options.signal);
       try {
         const fetchedMeta = await raceWithAbort(
-          adapter.fetchMetadata(toFetch, combined.signal),
+          adapter.fetchMetadata(toFetch, combined.signal, telemetry),
           combined.signal,
         );
         for (const meta of fetchedMeta) {

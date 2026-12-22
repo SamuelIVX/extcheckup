@@ -172,12 +172,15 @@ export function createMarketplaceMetadataAdapter(options: {
         const pub = item.publisher?.publisherName?.toLowerCase();
         const name = item.extensionName?.toLowerCase();
         if (pub && name) {
-          byId.set(`${pub}.${name}`, item);
+          // Key by tuple JSON so dotted publisher/name pairs can never collide.
+          byId.set(JSON.stringify([pub, name]), item);
         }
       }
 
       return extensions.map((ext) => {
-        const item = byId.get(`${ext.publisher.toLowerCase()}.${ext.name.toLowerCase()}`);
+        const item = byId.get(
+          JSON.stringify([ext.publisher.toLowerCase(), ext.name.toLowerCase()]),
+        );
         return {
           extension: ext,
           publisherVerified:

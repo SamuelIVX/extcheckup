@@ -220,10 +220,11 @@ export function commitCache(
 }
 
 /**
- * Return `true` when `fetchedAt` is strictly within `ttlMs` of `now`.
+ * Return `true` when `fetchedAt` is not in the future and strictly within `ttlMs` of `now`.
  */
 export function isCacheFresh(fetchedAt: string, ttlMs: number, now: Date): boolean {
   const fetchedMs = Date.parse(fetchedAt);
   if (!Number.isFinite(fetchedMs)) return false;
-  return now.getTime() - fetchedMs < ttlMs;
+  const age = now.getTime() - fetchedMs;
+  return age >= 0 && age < ttlMs;
 }

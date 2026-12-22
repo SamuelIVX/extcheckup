@@ -6,8 +6,9 @@
  */
 
 import type { ExtensionId, NetworkRequest, ScanDiagnostic, ThreatMatch } from '../types';
+import { isAmbiguousBlocklistId } from './blocklist';
 import { fetchHttpsJson, isValidHttpsUrl } from './http';
-import type { ThreatIntelAdapter } from './index';
+import type { AdapterTelemetry, ThreatIntelAdapter } from './index';
 
 export interface IsMaliciousOptions {
   readonly apiKey: string;
@@ -31,7 +32,11 @@ export function createIsMaliciousAdapter(options: IsMaliciousOptions): ThreatInt
 
   return {
     name: 'ismalicious',
-    async check(extensions: readonly ExtensionId[], signal: AbortSignal): Promise<ThreatMatch[]> {
+    async check(
+      extensions: readonly ExtensionId[],
+      signal: AbortSignal,
+      telemetry?: AdapterTelemetry,
+    ): Promise<ThreatMatch[]> {
       const payload = {
         extensions: extensions.map((ext) => ({
           id: `${ext.publisher.toLowerCase()}.${ext.name.toLowerCase()}`,
@@ -50,9 +55,9 @@ export function createIsMaliciousAdapter(options: IsMaliciousOptions): ThreatInt
         body: JSON.stringify(payload),
         timeoutMs: options.timeoutMs ?? 20_000,
         signal,
-        requests: options.requests ?? [],
-        diagnostics: options.diagnostics ?? [],
-        onAttempt: options.onAttempt,
+        requests: telemetry?.requests ?? options.requests ?? [],
+        diagnostics: telemetry?.diagnostics ?? options.diagnostics ?? [],
+        onAttempt: telemetry?.onAttempt ?? options.onAttempt,
         fetchImpl: options.fetchImpl,
       });
 
@@ -63,6 +68,7 @@ export function createIsMaliciousAdapter(options: IsMaliciousOptions): ThreatInt
       const data = response.data as {
         readonly results?: readonly {
           readonly id?: string;
+          readonly version?: string;
           readonly verdict?: 'malicious' | 'suspicious' | 'clean' | 'unknown';
           readonly reference?: string;
         }[];
@@ -72,10 +78,22 @@ export function createIsMaliciousAdapter(options: IsMaliciousOptions): ThreatInt
         throw new Error('isMalicious response failed shape validation');
       }
 
-      const byId = new Map<
+      const byIdVersion = new Map<
         string,
         { readonly verdict: ThreatMatch['verdict']; readonly reference?: string }
       >();
+      const byIdOnly = new Map<
+        string,
+        { readonly verdict: ThreatMatch['verdict']; readonly reference?: string }
+      >();
+      const versionCounts = new Map<string, number>();
+      for (const ext of extensions) {
+        if (!isAmbiguousBlocklistId(ext)) {
+          const joined = `${ext.publisher.toLowerCase()}.${ext.name.toLowerCase()}`;
+          versionCounts.set(joined, (versionCounts.get(joined) ?? 0) + 1);
+        }
+      }
+
       for (const item of data.results) {
         if (typeof item.id !== 'string') continue;
         const verdict =
@@ -89,17 +107,29 @@ export function createIsMaliciousAdapter(options: IsMaliciousOptions): ThreatInt
           typeof item.reference === 'string' && isValidHttpsUrl(item.reference)
             ? item.reference
             : undefined;
-        byId.set(item.id.toLowerCase(), { verdict, reference });
+        const normalizedId = item.id.toLowerCase();
+        if (typeof item.version === 'string' && item.version.length > 0) {
+          byIdVersion.set(JSON.stringify([normalizedId, item.version]), { verdict, reference });
+        } else {
+          byIdOnly.set(normalizedId, { verdict, reference });
+        }
       }
 
       const fetchedAt = new Date().toISOString();
       return extensions.map((ext) => {
-        const hit = byId.get(`${ext.publisher.toLowerCase()}.${ext.name.toLowerCase()}`);
+        if (isAmbiguousBlocklistId(ext)) {
+          return { extension: ext, verdict: 'unknown', source: 'ismalicious', fetchedAt };
+        }
+        const joined = `${ext.publisher.toLowerCase()}.${ext.name.toLowerCase()}`;
+        const exact = byIdVersion.get(JSON.stringify([joined, ext.version]));
+        // Only accept a versionless response item when a single version of this id was queried.
+        const fallback =
+          exact ?? ((versionCounts.get(joined) ?? 0) === 1 ? byIdOnly.get(joined) : undefined);
         return {
           extension: ext,
-          verdict: hit?.verdict ?? 'unknown',
+          verdict: fallback?.verdict ?? 'unknown',
           source: 'ismalicious',
-          ...(hit?.reference ? { reference: hit.reference } : {}),
+          ...(fallback?.reference ? { reference: fallback.reference } : {}),
           fetchedAt,
         };
       });

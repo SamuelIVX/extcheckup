@@ -450,6 +450,7 @@ describe('Spec 05 — feed merge, retry, identity-only egress, metadata', () => 
       blocklistUrl: BLOCKLIST_URL,
       cacheKey: TEST_KEY,
       onPartial: (p) => partials.push(p),
+      fetchImpl: (async () => jsonResponse({ malicious: [] })) as unknown as typeof fetch,
       now: () => FIXED_NOW,
     });
 
@@ -458,7 +459,7 @@ describe('Spec 05 — feed merge, retry, identity-only egress, metadata', () => 
     expect(res.diagnostics.some((d) => d.level === 'warn' && d.message.includes('meta-fail'))).toBe(
       true,
     );
-    expect(res.matches[0]?.verdict).toBe('clean');
+    expect(res.matches.every((m) => m.verdict === 'clean')).toBe(true);
   });
 
   it('metadataCacheRespects7DayTtl', async () => {
@@ -577,5 +578,64 @@ describe('Spec 05 — feed merge, retry, identity-only egress, metadata', () => 
 
     const feb27 = { ...mar1, lastUpdated: '2025-02-27T00:00:00.000Z' };
     expect(evaluateMetadataFindings(feb27, aug31).map((f) => f.code)).toEqual(['STALE_EXTENSION']);
+  });
+
+  it('futureCacheTimestampTreatedAsStaleAndRefetched', async () => {
+    const cacheDir = makeTempDir();
+    const future = new Date(FIXED_NOW.getTime() + 60_000).toISOString();
+    commitCache(
+      {
+        cacheVersion: 1,
+        payload: {
+          blocklist: { fetchedAt: future, url: BLOCKLIST_URL, ids: [] },
+          metadata: {},
+        },
+      },
+      cacheDir,
+      TEST_KEY,
+    );
+
+    const fetchSpy = vi.fn(async () => jsonResponse({ malicious: ['acme.ext'] }));
+    const res = await enrichExtensions([makeExt('acme', 'ext')], [], null, {
+      threatIntelEnabled: true,
+      metadataEnabled: false,
+      timeoutMs: 1000,
+      cacheDir,
+      blocklistUrl: BLOCKLIST_URL,
+      cacheKey: TEST_KEY,
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      now: () => FIXED_NOW,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(res.matches[0]?.verdict).toBe('malicious');
+  });
+
+  it('defaultBlocklistStillRunsAlongsideOptionalAdapterAndRecordsTelemetry', async () => {
+    const ext = makeExt('acme', 'evil', '1.0.0');
+    const blocklistFetch = vi.fn(async () => jsonResponse({ malicious: ['acme.evil'] }));
+    const keyedFetch = vi.fn(async () =>
+      jsonResponse({ results: [{ id: 'acme.evil', version: '1.0.0', verdict: 'clean' }] }),
+    );
+    const keyedAdapter = createIsMaliciousAdapter({
+      apiKey: 'k',
+      apiSecret: 's',
+      fetchImpl: keyedFetch as unknown as typeof fetch,
+    });
+
+    const res = await enrichExtensions([ext], [keyedAdapter], null, {
+      threatIntelEnabled: true,
+      metadataEnabled: false,
+      timeoutMs: 1000,
+      cacheDir: makeTempDir(),
+      blocklistUrl: BLOCKLIST_URL,
+      cacheKey: TEST_KEY,
+      fetchImpl: blocklistFetch as unknown as typeof fetch,
+      now: () => FIXED_NOW,
+    });
+
+    expect(blocklistFetch).toHaveBeenCalledTimes(1);
+    expect(keyedFetch).toHaveBeenCalledTimes(1);
+    expect(res.findingsByExtension.get(extensionKey(ext.id))?.[0]?.code).toBe('KNOWN_MALICIOUS');
+    expect(res.requests.map((r) => r.purpose).sort()).toEqual(['blocklist', 'threat-feed']);
   });
 });
