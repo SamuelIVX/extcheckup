@@ -64,7 +64,7 @@ function createMockContext(): vscode.ExtensionContext {
 }
 
 describe('Spec 01 — package.json manifest', () => {
-  it('manifestDeclaresExactlyTheThreeCommands', () => {
+  it('manifestDeclaresAllFourCommands', () => {
     const manifest = loadManifest();
     const commandIds = (manifest.contributes?.commands ?? []).map((cmd) => cmd.command).sort();
     expect(commandIds).toEqual([
@@ -238,7 +238,7 @@ describe('Spec 01 — extension activation and stubs', () => {
     deactivate();
   });
 
-  it('activateRegistersThreeCommandsOnce', () => {
+  it('activateRegistersFourCommandsOnce', () => {
     const context = createMockContext();
     contexts.push(context);
 

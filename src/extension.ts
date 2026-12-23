@@ -2,7 +2,7 @@
  * VS Code extension entry point for ExtCheckup.
  *
  * Performs no filesystem reads, no network I/O, and no automatic scan at
- * activation; only registers the three declared commands idempotently.
+ * activation; only registers the four declared commands idempotently.
  */
 
 import * as vscode from 'vscode';

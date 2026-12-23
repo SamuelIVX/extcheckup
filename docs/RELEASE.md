@@ -42,3 +42,10 @@ and no PAT is stored in repository secrets.
     - `npm run verify-release -- --vsix <downloaded.vsix> --ref v<version>`
 11. Confirm the Marketplace listing installs cleanly in a fresh profile.
 12. Include the self-scan summary in release notes (optionally link third-party scans such as Socket / isMalicious / VirusTotal).
+
+## Verifying a published release
+```bash
+sha256sum -c extcheckup-<version>.vsix.sha256
+gh attestation verify extcheckup-<version>.vsix --owner SamuelIVX
+npm run verify-release -- --vsix extcheckup-<version>.vsix --ref v<version>
+```

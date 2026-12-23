@@ -232,7 +232,8 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
         d.message.startsWith('Malformed extensions state file JSON:') ||
         d.message.startsWith('Extensions state file top-level value is not an array.') ||
         d.message.includes('in extensions state file.') ||
-        d.message.startsWith('Threat-intel enrichment hit'),
+        d.message.startsWith('Threat-intel enrichment hit') ||
+        d.message.startsWith('Enrich worker timed out'),
     );
   const overallStatus: ScanCoverageSummary['status'] =
     failedCount > 0 && completeCount === 0 && partialCount === 0
@@ -275,6 +276,7 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
   }
 
   return {
+    schemaVersion: 1,
     generatedAt: output.generatedAt,
     toolVersion: output.toolVersion,
     roots: output.roots,

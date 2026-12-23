@@ -213,6 +213,7 @@ export interface UnindexedCandidate {
 }
 
 export interface ScanReport {
+  readonly schemaVersion?: 1;
   readonly generatedAt: string; // ISO
   readonly toolVersion: string;
   readonly roots: readonly ScannedRoot[];

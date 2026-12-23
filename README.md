@@ -8,8 +8,8 @@
 [![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/samuelivx.extcheckup?label=Marketplace)](https://marketplace.visualstudio.com/items?itemName=samuelivx.extcheckup)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Audit the editor extensions already installed on your machine — read-only, offline-first, and
-without ever executing a line of their code.**
+**Audit the editor extensions already installed on your machine — read-only with respect to
+scanned extensions, offline-first, and without ever executing a line of their code.**
 
 ExtCheckup is a free, open-source VS Code extension. Think of it as `npm audit` for your editor:
 it inventories every extension installed across VS Code and its forks (Cursor, VSCodium,
