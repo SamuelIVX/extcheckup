@@ -4,6 +4,22 @@ All notable changes to ExtCheckup are documented in this file. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-23
+
+### Added
+- Scan coverage model (`complete | partial | failed | not-started`) with `COMPLETE / PARTIAL / FAILED` report banners, `intel: unknown` badges, and threshold visibility for incomplete extensions (PR #13).
+- Inventory failure and unindexed/obsolete/older/duplicate directory accounting across reports (PR #14).
+- Synthetic golden corpus (`fixtures/corpus/`, `fixtures/expected/manifest.json`, `corpus.test.ts`), unsupported non-JS artifact diagnostics, and `smoke-vsix` packaged VSIX smoke test wired into CI (PRs #16, #18).
+- `schemaVersion: 1` on `ScanReport`, inline-vs-worker parity test, and manifest/runtime config default parity test (PR #19).
+
+### Changed
+- Hardened `ci.yml` and `publish.yml` with SHA-pinned actions, full tag-time verify gates, `verify-release` on both fresh and resume paths, and draft-then-publish GitHub Releases with `--skip-duplicate` resume support (PR #15).
+- Refined IANA special-use IPv4 filtering (preserving `192.0.0.9`/`10`), direct/transitive/self dependency wording, heuristic score framing, and `read-only with respect to scanned extensions` documentation (PRs #16, #19).
+
+### Fixed
+- Bounded `threat-cache.json` reads (10 MiB cap, `0600` temp file mode), O(1)-memory streaming Unicode detector, findings-immediate/progress-throttled partial snapshots, config upper bounds (with matching `package.json` `maximum`s), and batched Marketplace metadata queries that do not cache failed batches (PRs #17–#19).
+- Validated `inventoryFailures` and `unindexedCandidates` in `isValidStoredReport()` and caught all scanner/discovery/enrichment timeout & I/O failure paths in coverage classification (PRs #14–#19).
+
 ## [0.1.2] — 2026-12-22
 
 ### Fixed
