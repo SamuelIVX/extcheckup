@@ -202,6 +202,7 @@ async function enumerateCandidates(
         worklist.push({ path: fullPath, isDir: false });
       } else if (
         dirent.isFile() &&
+        !seen.has(fullPath) &&
         UNSUPPORTED_EXECUTABLE_EXTS.has(extname(dirent.name).toLowerCase())
       ) {
         unsupportedCount++;

@@ -147,6 +147,7 @@ interface DeliveryPathResult {
   readonly paths: readonly string[];
   readonly detail: string;
   readonly hitCap: boolean;
+  readonly hasTransitive: boolean;
 }
 
 function formatPath(pathKeys: readonly string[]): string {
@@ -168,6 +169,7 @@ function enumerateDeliveryPaths(
       paths: retained,
       detail: `Referenced directly via ${retained.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${uniqueDirect.length} direct references).`,
       hitCap: false,
+      hasTransitive: false,
     };
   }
 
@@ -184,6 +186,7 @@ function enumerateDeliveryPaths(
   let prefixesVisited = 0;
   let truncatedMore = false;
   let hitCap = false;
+  let hasTransitive = false;
 
   const currentPath: string[] = [];
   const inPath = new Set<string>();
@@ -219,6 +222,9 @@ function enumerateDeliveryPaths(
       prefixesVisited++;
 
       if (next === targetKey) {
+        if (currentPath.length >= 2) {
+          hasTransitive = true;
+        }
         const formatted = formatPath([...currentPath, next]);
         if (!seenPaths.has(formatted)) {
           if (retainedPaths.length < MAX_DELIVERY_PATHS) {
@@ -242,7 +248,6 @@ function enumerateDeliveryPaths(
   }
 
   retainedPaths.sort(compareStrings);
-  const hasTransitive = retainedPaths.some((p) => p.split(' → ').length >= 3);
   const prefix = hasTransitive ? 'Reachable via dependency/pack chain:' : 'Referenced directly via';
   let detail = `${prefix} ${retainedPaths.join('; ')}.`;
   if (hitCap) {
@@ -251,7 +256,7 @@ function enumerateDeliveryPaths(
     detail = `${prefix} ${retainedPaths.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${retainedPaths.length + 1} paths).`;
   }
 
-  return { paths: retainedPaths, detail, hitCap };
+  return { paths: retainedPaths, detail, hitCap, hasTransitive };
 }
 
 function canonicalizeCycle(cycle: readonly string[]): string[] {
@@ -471,12 +476,11 @@ export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult {
         message: `Transitive delivery-path enumeration hit the ${MAX_PREFIXES_PER_TARGET}-prefix cap for "${targetKey}".`,
       });
     }
-    const hasTransitive = result.paths.some((p) => p.split(' → ').length >= 3);
     const selfOnly = sources.every((src) => src === targetKey);
     pushFinding(findingsRaw, targetKey, {
       code: 'TRANSITIVE_DEPENDENCY',
       severity: 'medium',
-      title: hasTransitive
+      title: result.hasTransitive
         ? 'Referenced via transitive dependency or pack chain'
         : selfOnly
           ? 'Self-referencing dependency or pack'

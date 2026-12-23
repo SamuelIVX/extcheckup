@@ -322,4 +322,55 @@ describe('Spec 08 — runtime guarantees & worker isolation', () => {
       }
     }
   });
+
+  it('inlineAndWorkerPathsMatchOnGoldenCorpus', async () => {
+    const corpusRoot = resolve(REPO_ROOT, 'fixtures', 'corpus');
+    const fixedNow = '2026-12-22T00:00:00.000Z';
+    const inlineReport = await runScan({
+      config: DEFAULT_CONFIG,
+      homeDir: '',
+      env: {},
+      extraRoots: [{ path: corpusRoot, fork: 'custom' }],
+      now: () => new Date(fixedNow),
+      toolVersion: 'parity-test',
+    });
+    const workerReport = await runScanInWorker({
+      workerPath: resolve(REPO_ROOT, 'dist', 'scanWorker.js'),
+      options: {
+        config: DEFAULT_CONFIG,
+        homeDir: '',
+        env: {},
+        extraRoots: [{ path: corpusRoot, fork: 'custom' }],
+        nowIso: fixedNow,
+        toolVersion: 'parity-test',
+      },
+    });
+    expect(workerReport).toEqual(inlineReport);
+  });
+
+  it('manifestConfigDefaultsMatchRuntimeDefaults', () => {
+    const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as {
+      contributes: {
+        configuration: { properties: Record<string, { default?: unknown }> };
+      };
+    };
+    const props = pkg.contributes.configuration.properties;
+    const expected: Record<string, unknown> = {
+      'extCheckup.roots': DEFAULT_CONFIG.roots,
+      'extCheckup.threatIntel.enabled': DEFAULT_CONFIG.threatIntelEnabled,
+      'extCheckup.threatIntel.blocklistUrl': DEFAULT_CONFIG.blocklistUrl,
+      'extCheckup.threatIntel.metadataEnabled': DEFAULT_CONFIG.metadataEnabled,
+      'extCheckup.scan.maxFileBytes': DEFAULT_CONFIG.maxFileBytes,
+      'extCheckup.scan.maxFilesPerExtension': DEFAULT_CONFIG.maxFilesPerExtension,
+      'extCheckup.scan.maxTotalBytesPerExtension': DEFAULT_CONFIG.maxTotalBytesPerExtension,
+      'extCheckup.scan.timeoutMs': DEFAULT_CONFIG.timeoutMs,
+      'extCheckup.scan.concurrency': DEFAULT_CONFIG.concurrency,
+      'extCheckup.severityThreshold': DEFAULT_CONFIG.severityThreshold,
+      'extCheckup.export.directory': DEFAULT_CONFIG.exportDirectory,
+    };
+    expect(Object.keys(props).sort()).toEqual(Object.keys(expected).sort());
+    for (const [key, value] of Object.entries(expected)) {
+      expect(props[key]?.default, `Default mismatch for ${key}`).toEqual(value);
+    }
+  });
 });

@@ -535,15 +535,22 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
         );
         const restoredDirs = new Set<string>();
         for (const ext of fromProfiles) {
+          restoredDirs.add(ext.installDir);
           if (!foundByKey.has(ext.installationKey)) {
             foundByKey.set(ext.installationKey, ext);
-            restoredDirs.add(ext.installDir);
           }
         }
         if (restoredDirs.size > 0) {
           for (let i = unindexed.length - 1; i >= 0; i--) {
             const cand = unindexed[i];
-            if (cand && restoredDirs.has(cand.path)) {
+            if (!cand) continue;
+            let candReal = cand.path;
+            try {
+              candReal = await realpath(cand.path);
+            } catch {
+              // Keep raw candidate path when canonical resolution fails.
+            }
+            if (restoredDirs.has(candReal)) {
               unindexed.splice(i, 1);
             }
           }
