@@ -166,7 +166,7 @@ function enumerateDeliveryPaths(
       .map((src) => formatPath([src, targetKey]));
     return {
       paths: retained,
-      detail: `Delivered transitively via ${retained.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${uniqueDirect.length} direct paths).`,
+      detail: `Referenced directly via ${retained.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${uniqueDirect.length} direct references).`,
       hitCap: false,
     };
   }
@@ -242,11 +242,13 @@ function enumerateDeliveryPaths(
   }
 
   retainedPaths.sort(compareStrings);
-  let detail = `Delivered transitively via ${retainedPaths.join('; ')}.`;
+  const hasTransitive = retainedPaths.some((p) => p.split(' → ').length >= 3);
+  const prefix = hasTransitive ? 'Reachable via dependency/pack chain:' : 'Referenced directly via';
+  let detail = `${prefix} ${retainedPaths.join('; ')}.`;
   if (hitCap) {
-    detail = `Delivered transitively via ${retainedPaths.join('; ')} (enumeration stopped at the cap, at least ${retainedPaths.length} paths).`;
+    detail = `${prefix} ${retainedPaths.join('; ')} (enumeration stopped at the cap, at least ${retainedPaths.length} paths).`;
   } else if (truncatedMore) {
-    detail = `Delivered transitively via ${retainedPaths.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${retainedPaths.length + 1} paths).`;
+    detail = `${prefix} ${retainedPaths.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${retainedPaths.length + 1} paths).`;
   }
 
   return { paths: retainedPaths, detail, hitCap };
@@ -469,10 +471,16 @@ export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult {
         message: `Transitive delivery-path enumeration hit the ${MAX_PREFIXES_PER_TARGET}-prefix cap for "${targetKey}".`,
       });
     }
+    const hasTransitive = result.paths.some((p) => p.split(' → ').length >= 3);
+    const selfOnly = sources.every((src) => src === targetKey);
     pushFinding(findingsRaw, targetKey, {
       code: 'TRANSITIVE_DEPENDENCY',
       severity: 'medium',
-      title: 'Installed via transitive dependency or pack',
+      title: hasTransitive
+        ? 'Referenced via transitive dependency or pack chain'
+        : selfOnly
+          ? 'Self-referencing dependency or pack'
+          : 'Referenced by another extension (direct dependency or pack)',
       detail: result.detail,
       source: 'graph',
     });

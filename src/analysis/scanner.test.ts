@@ -173,11 +173,28 @@ describe('Spec 04 — AST rules', () => {
 
   it('networkRequestAndHardcodedIpDetected', async () => {
     const ext = makeFixtureExt({
-      'index.js': 'fetch("https://198.51.100.42/payload");',
+      'index.js': 'fetch("https://93.184.216.34/payload");',
     });
     const res = await scanExtension(ext, DEFAULT_SCAN_OPTIONS);
     expect(res.findings.find((f) => f.code === 'NETWORK_REQUEST')?.severity).toBe('medium');
     expect(res.findings.find((f) => f.code === 'HARDCODED_IP')?.severity).toBe('medium');
+
+    // IANA globally reachable exceptions inside 192.0.0.0/24 must still flag, while neighbors do not.
+    const excRes9 = await scanExtension(
+      makeFixtureExt({ 'index.js': 'const ip = "192.0.0.9";' }),
+      DEFAULT_SCAN_OPTIONS,
+    );
+    expect(excRes9.findings.some((f) => f.code === 'HARDCODED_IP')).toBe(true);
+    const excRes10 = await scanExtension(
+      makeFixtureExt({ 'index.js': 'const ip = "192.0.0.10";' }),
+      DEFAULT_SCAN_OPTIONS,
+    );
+    expect(excRes10.findings.some((f) => f.code === 'HARDCODED_IP')).toBe(true);
+    const exclNeighbor = await scanExtension(
+      makeFixtureExt({ 'index.js': 'const ip = "192.0.0.8";' }),
+      DEFAULT_SCAN_OPTIONS,
+    );
+    expect(exclNeighbor.findings.some((f) => f.code === 'HARDCODED_IP')).toBe(false);
   });
 
   it('privateAndLoopbackIpNotFlagged', async () => {

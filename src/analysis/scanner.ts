@@ -6,7 +6,7 @@
  * Never executes, requires, or imports scanned code.
  */
 
-import { type Dirent, constants as fsConstants, type Stats } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
 import { type FileHandle, open, readdir, realpath } from 'node:fs/promises';
 import { extname, join, relative } from 'node:path';
 import * as acorn from 'acorn';
@@ -15,6 +15,20 @@ import type { Finding, InstalledExtension, ScanDiagnostic } from '../types';
 import { DeadlineExceeded, walkAst } from './ast-walk';
 import { aggregateCodeMatches, type CodeMatch, runTextFallbackRules } from './rules-code';
 import { detectInvisibleUnicode } from './unicode';
+
+const UNSUPPORTED_EXECUTABLE_EXTS: ReadonlySet<string> = new Set([
+  '.wasm',
+  '.node',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.exe',
+  '.sh',
+  '.ps1',
+  '.bat',
+  '.cmd',
+  '.html',
+]);
 
 export interface ScanOptions {
   readonly maxFileBytes: number;
@@ -94,6 +108,7 @@ async function enumerateCandidates(
   const files: string[] = [];
   const seen = new Set<string>();
   let observedSkips = 0;
+  let unsupportedCount = 0;
   let skippedLowerBound = false;
   let truncated = false;
   let timedOut = false;
@@ -161,16 +176,16 @@ async function enumerateCandidates(
       break;
     }
 
-    let dirents: Dirent[];
-    try {
-      dirents = await readdir(item.path, { withFileTypes: true });
-    } catch (err) {
+    const dirents = await readdir(item.path, { withFileTypes: true }).catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       diagnostics.push({
         level: 'warn',
         message: `Could not read directory during scan: ${message}`,
         path: item.path,
       });
+      return null;
+    });
+    if (!dirents) {
       continue;
     }
 
@@ -185,8 +200,21 @@ async function enumerateCandidates(
         worklist.push({ path: fullPath, isDir: true });
       } else if ((dirent.isFile() || dirent.isSymbolicLink()) && isJsFile(dirent.name)) {
         worklist.push({ path: fullPath, isDir: false });
+      } else if (
+        dirent.isFile() &&
+        UNSUPPORTED_EXECUTABLE_EXTS.has(extname(dirent.name).toLowerCase())
+      ) {
+        unsupportedCount++;
       }
     }
+  }
+
+  if (unsupportedCount > 0) {
+    diagnostics.push({
+      level: 'info',
+      message: `Extension contains ${unsupportedCount} unsupported non-JS artifact(s) (.wasm/.node/native/script/.html) that were not statically analyzed.`,
+      path: installDirReal,
+    });
   }
 
   return { files, observedSkips, skippedLowerBound, truncated, timedOut };

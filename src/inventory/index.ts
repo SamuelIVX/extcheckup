@@ -340,12 +340,16 @@ async function scanViaFallbackDirs(
       kept.push(best);
       for (const excluded of sorted.slice(1)) {
         const dirName = excluded.installDir.split(/[\\/]/).at(-1) ?? excluded.installDir;
+        const reason =
+          compareVersions(excluded.id.version, best.id.version) === 0
+            ? 'duplicate-version'
+            : 'older-version';
         unindexed.push({
           dirName,
           path: excluded.installDir,
           rootPath: rootRealPath,
           fork,
-          reason: 'older-version',
+          reason,
         });
       }
       diagnostics.push({

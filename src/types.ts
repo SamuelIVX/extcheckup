@@ -209,7 +209,7 @@ export interface UnindexedCandidate {
   readonly path: string;
   readonly rootPath: string;
   readonly fork: EditorFork;
-  readonly reason: 'unindexed' | 'obsolete' | 'older-version';
+  readonly reason: 'unindexed' | 'obsolete' | 'older-version' | 'duplicate-version';
 }
 
 export interface ScanReport {
