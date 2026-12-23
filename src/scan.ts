@@ -231,7 +231,8 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
         d.message.startsWith('Skipping extensions state file:') ||
         d.message.startsWith('Malformed extensions state file JSON:') ||
         d.message.startsWith('Extensions state file top-level value is not an array.') ||
-        d.message.includes('in extensions state file.'),
+        d.message.includes('in extensions state file.') ||
+        d.message.startsWith('Threat-intel enrichment hit'),
     );
   const overallStatus: ScanCoverageSummary['status'] =
     failedCount > 0 && completeCount === 0 && partialCount === 0

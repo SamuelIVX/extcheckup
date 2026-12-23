@@ -545,7 +545,7 @@ describe('Spec 06 — finalizeScan & runScan', () => {
 
     const html = renderReportHtml(report, { nonce: 'abc', cspSource: 'vscode-webview://test' });
     expect(html).toContain('Audit status: PARTIAL');
-    expect(html).toContain('not-started');
+    expect(html).toContain('<span class="badge sev-medium">not-started</span>');
     expect(html).toContain('intel: unknown');
   });
 
@@ -569,7 +569,7 @@ describe('Spec 06 — finalizeScan & runScan', () => {
             ],
             stats: {
               filesRead: 0,
-              filesSkipped: 1,
+              filesSkipped: 0,
               filesSkippedLowerBound: false,
               bytesRead: 0,
               truncated: false,

@@ -31,6 +31,10 @@ jobs:
         run: |
           VSIX="$(ls extcheckup-*.vsix | head -n 1)"
           npm run self-scan -- --vsix "${VSIX}"
+      - name: Smoke-test extracted VSIX activation and worker scan
+        run: |
+          VSIX="$(ls extcheckup-*.vsix | head -n 1)"
+          npm run smoke-vsix -- --vsix "${VSIX}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: extcheckup-build-artifacts

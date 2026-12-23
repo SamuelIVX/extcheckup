@@ -33,8 +33,9 @@ and no PAT is stored in repository secrets.
    - `npm run self-scan -- --vsix extcheckup-<version>.vsix`
    - `npm run verify-release -- --vsix extcheckup-<version>.vsix --ref HEAD`
 8. Smoke test in a clean editor profile:
+   - `npm run smoke-vsix -- --vsix extcheckup-<version>.vsix`
    - `code --extensions-dir "$(mktemp -d)" --install-extension extcheckup-<version>.vsix`
-   - Run scan, open report, export Markdown & JSON, uninstall.
+   - Run scan, open report, check keyboard focus/ARIA live counts/filter buttons/high contrast/200% zoom, export Markdown & JSON, uninstall.
    - *(If `code` CLI is unavailable, perform manually and note in the PR.)*
 9. Push tag `v<version>` and approve the `release` environment gate.
 10. Verify the published artifact downloaded from the GitHub Release:

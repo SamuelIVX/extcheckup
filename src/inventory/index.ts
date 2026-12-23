@@ -153,6 +153,7 @@ async function scanViaStateEntries(
   fork: EditorFork,
   diagnostics: ScanDiagnostic[],
   failures: InventoryFailure[],
+  seenFailurePaths: Set<string>,
 ): Promise<InstalledExtension[]> {
   const byKey = new Map<string, InstalledExtension>();
   for (const entry of entries) {
@@ -172,12 +173,16 @@ async function scanViaStateEntries(
         byKey.set(ext.installationKey, ext);
       }
     } else {
-      failures.push({
-        path: entry.resolvedDir,
-        rootPath: rootRealPath,
-        fork,
-        reason: loaded.diagnostics.at(-1)?.message ?? 'Failed to load extension manifest.',
-      });
+      const key = resolve(entry.resolvedDir);
+      if (!seenFailurePaths.has(key)) {
+        seenFailurePaths.add(key);
+        failures.push({
+          path: entry.resolvedDir,
+          rootPath: rootRealPath,
+          fork,
+          reason: loaded.diagnostics.at(-1)?.message ?? 'Failed to load extension manifest.',
+        });
+      }
     }
   }
   return [...byKey.values()];
@@ -238,6 +243,7 @@ async function scanViaFallbackDirs(
   diagnostics: ScanDiagnostic[],
   failures: InventoryFailure[],
   unindexed: UnindexedCandidate[],
+  seenFailurePaths: Set<string>,
 ): Promise<InstalledExtension[]> {
   let dirents: Dirent[];
   try {
@@ -261,10 +267,18 @@ async function scanViaFallbackDirs(
     }
     const dirName = dirent.name;
     if (obsolete.has(dirName)) {
+      const obsoletePath = join(rootRealPath, dirName);
+      unindexed.push({
+        dirName,
+        path: obsoletePath,
+        rootPath: rootRealPath,
+        fork,
+        reason: 'obsolete',
+      });
       diagnostics.push({
         level: 'info',
         message: `Skipping obsolete extension directory "${dirName}".`,
-        path: join(rootRealPath, dirName),
+        path: obsoletePath,
       });
       continue;
     }
@@ -283,12 +297,16 @@ async function scanViaFallbackDirs(
     const loaded = await loadExtension(candidateDir, rootRealPath, fork);
     diagnostics.push(...loaded.diagnostics);
     if (!loaded.extension) {
-      failures.push({
-        path: candidateDir,
-        rootPath: rootRealPath,
-        fork,
-        reason: loaded.diagnostics.at(-1)?.message ?? 'Failed to load extension manifest.',
-      });
+      const key = resolve(candidateDir);
+      if (!seenFailurePaths.has(key)) {
+        seenFailurePaths.add(key);
+        failures.push({
+          path: candidateDir,
+          rootPath: rootRealPath,
+          fork,
+          reason: loaded.diagnostics.at(-1)?.message ?? 'Failed to load extension manifest.',
+        });
+      }
       continue;
     }
 
@@ -388,6 +406,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
 
   const diagnostics: ScanDiagnostic[] = [];
   const failures: InventoryFailure[] = [];
+  const seenFailurePaths = new Set<string>();
   const unindexed: UnindexedCandidate[] = [];
   const scannedRoots: ScannedRoot[] = [];
   const groupedRoots = new Map<
@@ -476,6 +495,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
         primaryFork,
         diagnostics,
         failures,
+        seenFailurePaths,
       );
       for (const ext of fromState) {
         foundByKey.set(ext.installationKey, ext);
@@ -499,6 +519,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
         diagnostics,
         failures,
         unindexed,
+        seenFailurePaths,
       );
       for (const ext of fromFallback) {
         foundByKey.set(ext.installationKey, ext);
@@ -510,6 +531,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
           primaryFork,
           diagnostics,
           failures,
+          seenFailurePaths,
         );
         const restoredDirs = new Set<string>();
         for (const ext of fromProfiles) {
@@ -521,11 +543,7 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
         if (restoredDirs.size > 0) {
           for (let i = unindexed.length - 1; i >= 0; i--) {
             const cand = unindexed[i];
-            if (
-              cand &&
-              (cand.reason === 'older-version' || cand.reason === 'duplicate-version') &&
-              restoredDirs.has(cand.path)
-            ) {
+            if (cand && restoredDirs.has(cand.path)) {
               unindexed.splice(i, 1);
             }
           }

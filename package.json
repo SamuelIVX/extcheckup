@@ -144,6 +144,7 @@
     "pretest": "npm run build",
     "test": "vitest run",
     "self-scan": "tsup scripts/self-scan.ts --format cjs --external vscode --out-dir .tmp-scripts && node .tmp-scripts/self-scan.js",
+    "smoke-vsix": "tsup scripts/smoke-vsix.ts --format cjs --external vscode --out-dir .tmp-scripts && node .tmp-scripts/smoke-vsix.js",
     "verify-release": "tsup scripts/verify-release.ts --format cjs --external vscode --out-dir .tmp-scripts && node .tmp-scripts/verify-release.js",
     "package": "vsce package --no-dependencies",
     "vscode:prepublish": "npm run build"
