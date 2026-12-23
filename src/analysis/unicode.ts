@@ -31,47 +31,29 @@ function isEmojiCapable(cp: number | undefined): boolean {
   return EMOJI_CAPABLE_RE.test(String.fromCodePoint(cp));
 }
 
-function isEmojiZwj(codePoints: readonly number[], index: number): boolean {
-  let prevIdx = index - 1;
+function isEmojiZwjStreaming(
+  prev2: number | undefined,
+  prev1: number | undefined,
+  next: number | undefined,
+): boolean {
   // Allow an emoji variation selector (U+FE0F) between the preceding emoji and ZWJ.
-  if (prevIdx >= 0 && codePoints[prevIdx] === 0xfe0f) {
-    prevIdx--;
-  }
-  const prev = prevIdx >= 0 ? codePoints[prevIdx] : undefined;
-  const next = index + 1 < codePoints.length ? codePoints[index + 1] : undefined;
-  const prevEmoji = isEmojiCapable(prev);
+  const preceding = prev1 === 0xfe0f ? prev2 : prev1;
+  const prevEmoji = isEmojiCapable(preceding);
   const nextEmoji = next === 0xfe0f || isEmojiCapable(next);
   return prevEmoji && nextEmoji;
 }
 
 /**
- * Scan decoded source text for suspicious invisible Unicode sequences.
+ * Scan decoded source text for suspicious invisible Unicode sequences using
+ * constant extra memory (streaming single-pass with a 2-codepoint lookbehind).
  *
  * @param text - UTF-8 decoded file contents.
  * @returns Finding summary with first offending line, or `null` if clean.
  */
 export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null {
-  const codePoints: number[] = [];
-  const lineByIndex: number[] = [];
   let line = 1;
-
-  for (let i = 0; i < text.length; ) {
-    const cp = text.codePointAt(i);
-    if (cp === undefined) break;
-    codePoints.push(cp);
-    lineByIndex.push(line);
-    if (cp === 0x0d) {
-      line++;
-      // Treat CRLF as a single line break.
-      if (text.codePointAt(i + 1) === 0x0a) {
-        i += 2;
-        continue;
-      }
-    } else if (cp === 0x0a || cp === 0x2028 || cp === 0x2029) {
-      line++;
-    }
-    i += cp > 0xffff ? 2 : 1;
-  }
+  let prev2: number | undefined;
+  let prev1: number | undefined;
 
   let tagCount = 0;
   let firstTagLine = 0;
@@ -84,10 +66,13 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
   let zwCount = 0;
   let firstZwLine = 0;
 
-  for (let i = 0; i < codePoints.length; i++) {
-    const cp = codePoints[i];
-    if (cp === undefined) continue;
-    const curLine = lineByIndex[i] ?? 1;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    const curLine = line;
+    const nextIdx = cp === 0x0d && text.codePointAt(i + 1) === 0x0a ? i + 2 : i + step;
+    const nextCp = nextIdx < text.length ? text.codePointAt(nextIdx) : undefined;
 
     if (isTagChar(cp)) {
       if (tagCount === 0) firstTagLine = curLine;
@@ -110,10 +95,18 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
     if (isZeroWidthAlways(cp)) {
       if (zwCount === 0) firstZwLine = curLine;
       zwCount++;
-    } else if (cp === 0x200d && !isEmojiZwj(codePoints, i)) {
+    } else if (cp === 0x200d && !isEmojiZwjStreaming(prev2, prev1, nextCp)) {
       if (zwCount === 0) firstZwLine = curLine;
       zwCount++;
     }
+
+    if (cp === 0x0d || cp === 0x0a || cp === 0x2028 || cp === 0x2029) {
+      line++;
+    }
+
+    prev2 = prev1;
+    prev1 = cp;
+    i = nextIdx;
   }
 
   const parts: string[] = [];

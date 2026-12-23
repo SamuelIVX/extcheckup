@@ -305,8 +305,30 @@ export async function scanExtension(
   let truncated = enumerated.truncated;
   let timedOut = enumerated.timedOut;
 
-  const emitPartial = (): void => {
+  const PARTIAL_INTERVAL_MS = 250;
+  const PARTIAL_FILE_STRIDE = 25;
+  let lastPartialMs = 0;
+  let lastPartialProcessed = 0;
+  let lastPartialMatches = 0;
+
+  const emitPartial = (force = false): void => {
     if (!options.onPartial) return;
+    const now = performance.now();
+    const processed = filesRead + filesSkipped;
+    const findingsChanged = matches.length !== lastPartialMatches;
+    if (
+      !force &&
+      !timedOut &&
+      !findingsChanged &&
+      lastPartialMs > 0 &&
+      now - lastPartialMs < PARTIAL_INTERVAL_MS &&
+      processed - lastPartialProcessed < PARTIAL_FILE_STRIDE
+    ) {
+      return;
+    }
+    lastPartialMs = now;
+    lastPartialProcessed = processed;
+    lastPartialMatches = matches.length;
     options.onPartial({
       findings: aggregateCodeMatches(matches),
       diagnostics: [...diagnostics],
@@ -322,7 +344,7 @@ export async function scanExtension(
   };
 
   if (timedOut) {
-    emitPartial();
+    emitPartial(true);
   }
 
   for (let i = 0; !timedOut && i < enumerated.files.length; i++) {

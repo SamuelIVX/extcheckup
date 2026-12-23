@@ -521,7 +521,11 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
         if (restoredDirs.size > 0) {
           for (let i = unindexed.length - 1; i >= 0; i--) {
             const cand = unindexed[i];
-            if (cand && cand.reason === 'older-version' && restoredDirs.has(cand.path)) {
+            if (
+              cand &&
+              (cand.reason === 'older-version' || cand.reason === 'duplicate-version') &&
+              restoredDirs.has(cand.path)
+            ) {
               unindexed.splice(i, 1);
             }
           }

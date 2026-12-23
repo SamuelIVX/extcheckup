@@ -121,60 +121,72 @@ export function createMarketplaceMetadataAdapter(options: {
     ): Promise<MarketplaceMetadata[]> {
       if (extensions.length === 0) return [];
 
+      const METADATA_BATCH_SIZE = 50;
       const uniqueIds = [
         ...new Set(extensions.map((e) => `${e.publisher.toLowerCase()}.${e.name.toLowerCase()}`)),
       ];
-      const body = JSON.stringify({
-        filters: [
-          {
-            criteria: uniqueIds.map((value) => ({ filterType: 7, value })),
-            pageSize: uniqueIds.length,
-          },
-        ],
-        flags: 0x1 | 0x2 | 0x4 | 0x100,
-      });
-
-      const response = await fetchHttpsJson({
-        url,
-        purpose: 'metadata',
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json;api-version=3.0-preview.1',
-        },
-        body,
-        timeoutMs: options.timeoutMs,
-        signal,
-        requests: options.requests,
-        diagnostics: options.diagnostics,
-        onAttempt: options.onAttempt,
-        fetchImpl: options.fetchImpl,
-      });
-
-      if (!response.ok) {
-        return [];
-      }
-
-      const data = response.data as {
-        readonly results?: readonly { readonly extensions?: readonly GalleryExtension[] }[];
-      };
-      const items = data?.results?.[0]?.extensions;
-      if (!Array.isArray(items)) {
-        options.diagnostics.push({
-          level: 'warn',
-          message: 'Marketplace metadata response failed shape validation.',
-        });
-        return [];
-      }
-
       const byId = new Map<string, GalleryExtension>();
-      for (const item of items) {
-        const pub = item.publisher?.publisherName?.toLowerCase();
-        const name = item.extensionName?.toLowerCase();
-        if (pub && name) {
-          // Key by tuple JSON so dotted publisher/name pairs can never collide.
-          byId.set(JSON.stringify([pub, name]), item);
+      let anyBatchSucceeded = false;
+
+      for (let i = 0; i < uniqueIds.length; i += METADATA_BATCH_SIZE) {
+        if (signal.aborted) break;
+        const batch = uniqueIds.slice(i, i + METADATA_BATCH_SIZE);
+        const body = JSON.stringify({
+          filters: [
+            {
+              criteria: batch.map((value) => ({ filterType: 7, value })),
+              pageSize: batch.length,
+            },
+          ],
+          flags: 0x1 | 0x2 | 0x4 | 0x100,
+        });
+
+        const response = await fetchHttpsJson({
+          url,
+          purpose: 'metadata',
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json;api-version=3.0-preview.1',
+          },
+          body,
+          timeoutMs: options.timeoutMs,
+          signal,
+          requests: options.requests,
+          diagnostics: options.diagnostics,
+          onAttempt: options.onAttempt,
+          fetchImpl: options.fetchImpl,
+        });
+
+        if (!response.ok) {
+          continue;
         }
+
+        const data = response.data as {
+          readonly results?: readonly { readonly extensions?: readonly GalleryExtension[] }[];
+        };
+        const items = data?.results?.[0]?.extensions;
+        if (!Array.isArray(items)) {
+          options.diagnostics.push({
+            level: 'warn',
+            message: 'Marketplace metadata response failed shape validation.',
+          });
+          continue;
+        }
+
+        anyBatchSucceeded = true;
+        for (const item of items) {
+          const pub = item.publisher?.publisherName?.toLowerCase();
+          const name = item.extensionName?.toLowerCase();
+          if (pub && name) {
+            // Key by tuple JSON so dotted publisher/name pairs can never collide.
+            byId.set(JSON.stringify([pub, name]), item);
+          }
+        }
+      }
+
+      if (!anyBatchSucceeded) {
+        return [];
       }
 
       return extensions.map((ext) => {
