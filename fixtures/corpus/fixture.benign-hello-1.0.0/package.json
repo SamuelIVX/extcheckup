@@ -1,0 +1,9 @@
+{
+  "publisher": "fixture",
+  "name": "benign-hello",
+  "version": "1.0.0",
+  "displayName": "Benign Hello",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./index.js",
+  "repository": { "url": "https://github.com/example/benign-hello" }
+}

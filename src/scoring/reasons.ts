@@ -23,7 +23,7 @@ export const CODE_REASONS: Readonly<Record<FindingCode, string>> = {
   NEW_FUNCTION: 'Constructs dynamic code at runtime via Function().',
   DYNAMIC_REQUIRE: 'Loads modules dynamically via a non-literal require() or import() expression.',
   TRANSITIVE_DEPENDENCY:
-    'Installed via another extension’s extensionDependencies or extensionPack.',
+    'Referenced by another extension’s extensionDependencies or extensionPack (does not prove install order).',
   BASE64_BLOB: 'Contains a large base64-encoded blob that may conceal an embedded payload.',
   HARDCODED_IP: 'Contains a hardcoded public IPv4 address.',
   PUBLISHER_UNVERIFIED: 'Marketplace publisher is not marked as domain-verified.',

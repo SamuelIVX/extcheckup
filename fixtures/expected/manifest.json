@@ -1,0 +1,22 @@
+{
+  "fixture.benign-hello@1.0.0": {
+    "codes": [],
+    "coverage": "complete"
+  },
+  "fixture.reserved-ip-and-wasm@1.0.0": {
+    "codes": [],
+    "coverage": "complete",
+    "expectUnsupportedArtifactDiagnostic": true
+  },
+  "fixture.suspicious-loader@0.0.1": {
+    "codes": [
+      "ACTIVATION_BROAD",
+      "CHILD_PROCESS",
+      "EVAL",
+      "MISSING_REPOSITORY",
+      "READS_SENSITIVE_PATH",
+      "SUSPICIOUS_VERSION"
+    ],
+    "coverage": "complete"
+  }
+}

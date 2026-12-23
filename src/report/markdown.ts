@@ -7,7 +7,7 @@ import type { ScanReport, Severity } from '../types';
 import { escapeMarkdown, truncateEvidence } from './escape';
 
 export const REPORT_DISCLAIMER =
-  'ExtCheckup flags known-bad signals. It does not certify an extension as safe.';
+  'ExtCheckup flags known-bad signals using a heuristic risk signal score (not a probability of malware). It does not certify an extension as safe.';
 
 const SEVERITY_ORDER: readonly Severity[] = ['critical', 'high', 'medium', 'low', 'info'];
 

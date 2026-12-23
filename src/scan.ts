@@ -118,6 +118,12 @@ export function classifyCodeCoverage(result: ScanResult): ScanCoverage {
   if (result.stats.truncated) {
     return { status: 'partial', reason: 'Static scan hit a resource cap.' };
   }
+  if (result.stats.filesSkipped > 0) {
+    return {
+      status: 'partial',
+      reason: 'One or more candidate files were skipped or excluded during scan.',
+    };
+  }
   if (
     result.diagnostics.some(
       (d) =>
@@ -222,7 +228,10 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
         d.message.startsWith('Could not reconcile extensions root:') ||
         d.message.startsWith('Could not read profiles directory:') ||
         d.message.startsWith('Could not resolve profile directory:') ||
-        d.message.startsWith('Skipping extensions state file:'),
+        d.message.startsWith('Skipping extensions state file:') ||
+        d.message.startsWith('Malformed extensions state file JSON:') ||
+        d.message.startsWith('Extensions state file top-level value is not an array.') ||
+        d.message.includes('in extensions state file.'),
     );
   const overallStatus: ScanCoverageSummary['status'] =
     failedCount > 0 && completeCount === 0 && partialCount === 0

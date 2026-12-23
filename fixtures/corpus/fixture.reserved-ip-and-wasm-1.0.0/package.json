@@ -1,0 +1,9 @@
+{
+  "publisher": "fixture",
+  "name": "reserved-ip-and-wasm",
+  "version": "1.0.0",
+  "displayName": "Reserved IP and Wasm",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./index.js",
+  "repository": { "url": "https://github.com/example/reserved-ip-and-wasm" }
+}

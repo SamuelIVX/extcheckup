@@ -98,18 +98,28 @@ export function matchesSensitivePath(value: string): boolean {
   return SENSITIVE_PATH_TOKENS.some((token) => lower.includes(token));
 }
 
-function isPrivateOrLoopback(a: number, b: number, c: number, d: number): boolean {
-  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
-  if (a === 127) return true;
-  if (a === 10) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 169 && b === 254) return true;
+function isSpecialUseIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8 ("this host")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 0 && c === 0) {
+    // IANA marks 192.0.0.9 (PCP anycast) and 192.0.0.10 (TURN anycast) as globally reachable.
+    return d !== 9 && d !== 10;
+  }
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmark)
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast (224/4), reserved & broadcast (240/4)
   return false;
 }
 
 /**
- * Return `true` if `value` contains a valid public (non-loopback, non-private) IPv4 literal.
+ * Return `true` if `value` contains a valid globally routable (non-special-use) IPv4 literal.
  */
 export function containsPublicIpv4(value: string): boolean {
   IPV4_RE.lastIndex = 0;
@@ -119,7 +129,7 @@ export function containsPublicIpv4(value: string): boolean {
     const b = Number(match[2]);
     const c = Number(match[3]);
     const d = Number(match[4]);
-    if (a <= 255 && b <= 255 && c <= 255 && d <= 255 && !isPrivateOrLoopback(a, b, c, d)) {
+    if (a <= 255 && b <= 255 && c <= 255 && d <= 255 && !isSpecialUseIpv4(a, b, c, d)) {
       return true;
     }
     match = IPV4_RE.exec(value);

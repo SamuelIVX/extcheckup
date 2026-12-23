@@ -259,7 +259,7 @@ describe('Spec 03 — buildDependencyGraph & analyzeGraph', () => {
     const { findingsByExtension } = analyzeGraph(graph);
     const detail = findingsByExtension.get(target.installationKey)?.[0]?.detail ?? '';
 
-    expect(detail).toContain('showing first 10 of at least 12 direct paths');
+    expect(detail).toContain('showing first 10 of at least 12 direct references');
     for (let i = 0; i < 10; i++) {
       expect(detail).toContain(`s${String(i).padStart(2, '0')}`);
     }
