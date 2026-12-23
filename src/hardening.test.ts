@@ -139,7 +139,30 @@ describe('Spec 08 — manifest, workflows, docs, and verify-release', () => {
     expect(workflow).toContain('actions/attest-build-provenance@');
     expect(workflow).toContain('vsce publish --oidc --packagePath');
     expect(workflow).toContain('Refuse non-tag ref');
+    expect(workflow).toContain('npm run typecheck');
+    expect(workflow).toContain('npm run lint');
+    expect(workflow).toContain('npm test');
+    expect(workflow).toContain('npm run verify-release');
+    expect(workflow).toMatch(/gh release create[\s\S]*?\s--draft(?:\s|$)/);
+    expect(workflow).toMatch(/gh release edit[\s\S]*?--draft=false/);
     expect(workflow).not.toMatch(/extcheckup-\$\{\{\s*github\.ref_name\s*\}\}\.vsix/);
+  });
+
+  it('allWorkflowActionsAreShaPinned', () => {
+    const workflowDir = resolve(REPO_ROOT, '.github', 'workflows');
+    const files = readdirSync(workflowDir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const content = readFileSync(resolve(workflowDir, file), 'utf8');
+      for (const match of content.matchAll(/uses:\s*([^\s#]+)/g)) {
+        const ref = match[1];
+        if (!ref || ref.startsWith('./')) continue;
+        expect(
+          /@[0-9a-f]{40}$/.test(ref),
+          `Workflow ${file} uses unpinned action reference "${ref}"`,
+        ).toBe(true);
+      }
+    }
   });
 
   it('threatModelMapsEveryThreatToATest', () => {

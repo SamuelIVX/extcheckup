@@ -122,6 +122,8 @@ export function classifyCodeCoverage(result: ScanResult): ScanCoverage {
     result.diagnostics.some(
       (d) =>
         d.message.startsWith('Skipping unreadable file') ||
+        d.message.startsWith('Could not open file during scan:') ||
+        d.message.startsWith('Could not read file during scan:') ||
         d.message.startsWith('Could not read directory during scan:'),
     )
   ) {
@@ -218,7 +220,9 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
         d.message.startsWith('Could not read extensions root:') ||
         d.message.startsWith('Could not access extensions root:') ||
         d.message.startsWith('Could not reconcile extensions root:') ||
-        d.message.startsWith('Could not read profiles directory:'),
+        d.message.startsWith('Could not read profiles directory:') ||
+        d.message.startsWith('Could not resolve profile directory:') ||
+        d.message.startsWith('Skipping extensions state file:'),
     );
   const overallStatus: ScanCoverageSummary['status'] =
     failedCount > 0 && completeCount === 0 && partialCount === 0

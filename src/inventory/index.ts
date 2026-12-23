@@ -318,12 +318,19 @@ async function scanViaFallbackDirs(
 
   const kept: InstalledExtension[] = [];
   for (const [logicalId, versions] of grouped.entries()) {
-    if (versions.length === 1) {
-      const only = versions[0];
+    const deduped = new Map<string, InstalledExtension>();
+    for (const v of versions) {
+      if (!deduped.has(v.installationKey)) {
+        deduped.set(v.installationKey, v);
+      }
+    }
+    const uniqueVersions = [...deduped.values()];
+    if (uniqueVersions.length === 1) {
+      const only = uniqueVersions[0];
       if (only) kept.push(only);
       continue;
     }
-    const sorted = [...versions].sort((a, b) => {
+    const sorted = uniqueVersions.sort((a, b) => {
       const cmp = compareVersions(b.id.version, a.id.version);
       if (cmp !== 0) return cmp;
       return compareStrings(a.installationKey, b.installationKey);

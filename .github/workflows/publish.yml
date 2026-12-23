@@ -21,7 +21,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Refuse non-tag ref
         run: |
           if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
@@ -37,11 +37,14 @@ jobs:
             exit 1
           fi
           echo "VSIX_PATH=extcheckup-${TAG_VERSION}.vsix" >> "${GITHUB_ENV}"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
       - run: npm run build
       - name: Check for existing GitHub Release (resume support)
         env:
@@ -59,6 +62,8 @@ jobs:
       - name: Self-scan packaged VSIX
         if: env.RELEASE_EXISTS != 'true'
         run: npm run self-scan -- --vsix "${VSIX_PATH}"
+      - name: Verify packaged VSIX matches tagged commit
+        run: npm run verify-release -- --vsix "${VSIX_PATH}" --ref "${GITHUB_REF_NAME}"
       - name: Generate SHA-256 and per-file hash manifest
         if: env.RELEASE_EXISTS != 'true'
         run: |
@@ -87,10 +92,10 @@ jobs:
           "
       - name: Attest build provenance
         if: env.RELEASE_EXISTS != 'true'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: ${{ env.VSIX_PATH }}
-      - name: Create GitHub Release
+      - name: Create draft GitHub Release
         if: env.RELEASE_EXISTS != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,6 +106,11 @@ jobs:
             release-manifest.json \
             self-scan-report.md \
             self-scan-report.json \
+            --draft \
             --generate-notes
       - name: Publish attested VSIX via Marketplace Trusted Publishing (OIDC)
-        run: npx vsce publish --oidc --packagePath "${VSIX_PATH}"
+        run: npx vsce publish --oidc --packagePath "${VSIX_PATH}" --skip-duplicate
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${GITHUB_REF_NAME}" --draft=false
