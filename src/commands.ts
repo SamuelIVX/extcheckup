@@ -212,6 +212,37 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
     }
   }
 
+  if (value.inventoryFailures !== undefined) {
+    if (!Array.isArray(value.inventoryFailures)) return false;
+    for (const fail of value.inventoryFailures) {
+      if (
+        !isRecord(fail) ||
+        typeof fail.path !== 'string' ||
+        typeof fail.rootPath !== 'string' ||
+        typeof fail.fork !== 'string' ||
+        typeof fail.reason !== 'string'
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (value.unindexedCandidates !== undefined) {
+    if (!Array.isArray(value.unindexedCandidates)) return false;
+    for (const cand of value.unindexedCandidates) {
+      if (
+        !isRecord(cand) ||
+        typeof cand.dirName !== 'string' ||
+        typeof cand.path !== 'string' ||
+        typeof cand.rootPath !== 'string' ||
+        typeof cand.fork !== 'string' ||
+        typeof cand.reason !== 'string'
+      ) {
+        return false;
+      }
+    }
+  }
+
   return true;
 }
 
