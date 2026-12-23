@@ -24,6 +24,13 @@ export function renderReportMarkdown(report: ScanReport): string {
   lines.push(`# ExtCheckup Report — ${escapeMarkdown(report.generatedAt)}`);
   lines.push(`> ${REPORT_DISCLAIMER}`);
   lines.push('');
+  if (report.coverage) {
+    const cov = report.coverage;
+    lines.push(
+      `**Audit status: ${cov.status.toUpperCase()}** — complete: ${cov.complete}, partial: ${cov.partial}, failed: ${cov.failed}, not-started: ${cov.notStarted}, timed-out: ${cov.timedOut}`,
+    );
+    lines.push('');
+  }
   lines.push(`- Tool version: ${escapeMarkdown(report.toolVersion)}`);
   lines.push(`- Extensions discovered: ${report.discovered}`);
   lines.push(`- Roots probed: ${report.roots.length}`);
@@ -88,9 +95,21 @@ export function renderReportMarkdown(report: ScanReport): string {
   } else {
     for (const risk of report.extensions) {
       const { id } = risk.extension;
+      const covTag =
+        risk.coverage && risk.coverage.status !== 'complete'
+          ? ` [${risk.coverage.status.toUpperCase()}]`
+          : '';
+      const intelTag = risk.findings.some((f) => f.code === 'THREAT_INTEL_UNKNOWN')
+        ? ' [INTEL UNKNOWN]'
+        : '';
       lines.push(
-        `### ${escapeMarkdown(`${id.publisher}.${id.name}@${id.version}`)} — ${risk.severity} (${risk.score}/100)`,
+        `### ${escapeMarkdown(`${id.publisher}.${id.name}@${id.version}`)} — ${risk.severity} (${risk.score}/100)${covTag}${intelTag}`,
       );
+      if (risk.coverage && risk.coverage.status !== 'complete' && risk.coverage.reason) {
+        lines.push(
+          `- Coverage: ${escapeMarkdown(risk.coverage.status)} — ${escapeMarkdown(risk.coverage.reason)}`,
+        );
+      }
       lines.push(`- Display name: ${escapeMarkdown(risk.extension.displayName)}`);
       if (risk.extension.description.length > 0) {
         lines.push(`- Description: ${escapeMarkdown(risk.extension.description)}`);

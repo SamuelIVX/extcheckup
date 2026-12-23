@@ -24,6 +24,8 @@ import {
   extensionKey,
   type Finding,
   type InstalledExtension,
+  type ScanCoverage,
+  type ScanCoverageSummary,
   type ScanDiagnostic,
   type ScannedRoot,
   type ScanReport,
@@ -56,6 +58,7 @@ export interface ScanPhaseOutput {
   readonly manifestFindings: ReadonlyMap<string, readonly Finding[]>;
   readonly graphFindings: ReadonlyMap<string, readonly Finding[]>;
   readonly codeResults: ReadonlyMap<string, ScanResult>;
+  readonly coverageByExtension?: ReadonlyMap<string, ScanCoverage>;
   readonly intelFindings: ReadonlyMap<string, readonly Finding[]>;
   readonly enrich: Pick<EnrichResult, 'requests' | 'diagnostics'>;
   readonly cachePath?: string;
@@ -94,6 +97,30 @@ function unknownIntelFinding(ext: InstalledExtension): Finding {
 }
 
 /**
+ * Classify per-extension scan coverage from a completed `ScanResult`,
+ * distinguishing clean scans from timeouts, resource caps, and I/O failures.
+ */
+export function classifyCodeCoverage(result: ScanResult): ScanCoverage {
+  if (
+    result.diagnostics.some((d) =>
+      d.message.startsWith('Could not resolve extension directory for scanning:'),
+    )
+  ) {
+    return { status: 'failed', reason: 'Could not resolve extension directory.' };
+  }
+  if (result.stats.timedOut) {
+    return { status: 'partial', reason: 'Static scan timed out.' };
+  }
+  if (result.stats.truncated) {
+    return { status: 'partial', reason: 'Static scan hit a resource cap.' };
+  }
+  if (result.diagnostics.some((d) => d.message.startsWith('Skipping unreadable file'))) {
+    return { status: 'partial', reason: 'One or more candidate files could not be read.' };
+  }
+  return { status: 'complete' };
+}
+
+/**
  * Pure report assembly: merges findings per installation, scores, filters by
  * `severityThreshold`, sorts deterministically (`severity` desc → `extensionKey`
  * asc → `installationKey` asc), summarizes, and collects diagnostics.
@@ -106,6 +133,11 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
   let bytesRead = 0;
 
   const scored: ExtensionRisk[] = [];
+  let completeCount = 0;
+  let partialCount = 0;
+  let failedCount = 0;
+  let notStartedCount = 0;
+  let timedOutCount = 0;
 
   for (const ext of output.extensions) {
     const instKey = ext.installationKey;
@@ -127,18 +159,64 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
       if (codeResult.stats.filesSkippedLowerBound) {
         filesSkippedLowerBound = true;
       }
+      if (codeResult.stats.timedOut) {
+        timedOutCount++;
+      }
     }
 
     const intel = output.intelFindings.get(extKey);
     if (intel) merged.push(...intel);
 
-    scored.push(scoreExtension(ext, merged));
+    let coverage: ScanCoverage;
+    const explicit = output.coverageByExtension?.get(instKey);
+    if (explicit) {
+      coverage = explicit;
+    } else if (!codeResult) {
+      coverage = { status: 'not-started', reason: 'Static scan did not run.' };
+    } else {
+      coverage = classifyCodeCoverage(codeResult);
+    }
+
+    if (coverage.status === 'complete') completeCount++;
+    else if (coverage.status === 'partial') partialCount++;
+    else if (coverage.status === 'failed') failedCount++;
+    else notStartedCount++;
+
+    scored.push({ ...scoreExtension(ext, merged), coverage });
   }
 
   diagnostics.push(...output.enrich.diagnostics);
 
   const minRank = SEVERITY_RANK[output.config.severityThreshold];
-  const filtered = scored.filter((risk) => SEVERITY_RANK[risk.severity] >= minRank);
+  // Never hide incomplete/failed/unscanned extensions behind severityThreshold.
+  const filtered = scored.filter(
+    (risk) =>
+      SEVERITY_RANK[risk.severity] >= minRank ||
+      (risk.coverage !== undefined && risk.coverage.status !== 'complete'),
+  );
+
+  const hasDiscoveryOrErrorDiag = diagnostics.some(
+    (d) => d.level === 'error' || d.message.startsWith('Could not read extensions root:'),
+  );
+  const overallStatus: ScanCoverageSummary['status'] =
+    failedCount > 0 && completeCount === 0 && partialCount === 0
+      ? 'failed'
+      : partialCount > 0 ||
+          failedCount > 0 ||
+          notStartedCount > 0 ||
+          timedOutCount > 0 ||
+          hasDiscoveryOrErrorDiag
+        ? 'partial'
+        : 'complete';
+
+  const coverageSummary: ScanCoverageSummary = {
+    status: overallStatus,
+    complete: completeCount,
+    partial: partialCount,
+    failed: failedCount,
+    notStarted: notStartedCount,
+    timedOut: timedOutCount,
+  };
 
   filtered.sort((a, b) => {
     const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
@@ -178,6 +256,7 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
       metadataRequested: output.metadataRequested,
     },
     diagnostics,
+    coverage: coverageSummary,
   };
 }
 
@@ -250,6 +329,7 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
   diagnostics.push(...graphAnalysis.diagnostics);
 
   const codeResults = new Map<string, ScanResult>();
+  const coverageByExtension = new Map<string, ScanCoverage>();
   let done = 0;
   const total = discovered.extensions.length;
 
@@ -280,6 +360,22 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
         throw abortErr;
       }
       const message = err instanceof Error ? err.message : String(err);
+      const partial = codeResults.get(ext.installationKey);
+      if (partial) {
+        codeResults.set(ext.installationKey, {
+          ...partial,
+          stats: { ...partial.stats, truncated: true },
+        });
+        coverageByExtension.set(ext.installationKey, {
+          status: 'partial',
+          reason: `Static scan failed: ${message}`,
+        });
+      } else {
+        coverageByExtension.set(ext.installationKey, {
+          status: 'failed',
+          reason: `Static scan failed: ${message}`,
+        });
+      }
       diagnostics.push({
         level: 'error',
         message: `Static scan failed for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}: ${message}`,
@@ -423,6 +519,7 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
     manifestFindings,
     graphFindings: graphAnalysis.findingsByExtension,
     codeResults,
+    coverageByExtension,
     intelFindings,
     enrich: enrichSummary,
     cachePath,

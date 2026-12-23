@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type * as vscode from 'vscode';
 import type { ScanResult } from './analysis/scanner';
-import { finalizeScan } from './scan';
+import { classifyCodeCoverage, finalizeScan } from './scan';
 import type {
   PreparedScan,
   SerializedEnrichPartial,
@@ -25,6 +25,7 @@ import {
   type Finding,
   type InstalledExtension,
   type NetworkRequest,
+  type ScanCoverage,
   type ScanDiagnostic,
   type ScanReport,
 } from './types';
@@ -158,6 +159,7 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
 
     const diagnostics: ScanDiagnostic[] = [...prepared.diagnostics];
     const codeResults = new Map<string, ScanResult>();
+    const coverageByExtension = new Map<string, ScanCoverage>();
     const intelFindings = new Map<string, readonly Finding[]>();
     let enrichRequests: readonly NetworkRequest[] = [];
     let enrichDiagnostics: readonly ScanDiagnostic[] = [];
@@ -308,6 +310,10 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
               diagnostics: partial.diagnostics,
               stats: { ...partial.stats, truncated: true, timedOut: true },
             });
+            coverageByExtension.set(ext.installationKey, {
+              status: 'partial',
+              reason: `Hard timeout after ${options.config.timeoutMs + GRACE_MS} ms.`,
+            });
             diagnostics.push({
               level: 'warn',
               message: `Extension scan hard-timed out after ${options.config.timeoutMs + GRACE_MS} ms for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}.`,
@@ -348,12 +354,25 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
           } else if (msg.type === 'scanned') {
             finish(() => {
               codeResults.set(ext.installationKey, msg.result);
+              coverageByExtension.set(ext.installationKey, classifyCodeCoverage(msg.result));
             });
           } else if (msg.type === 'error') {
             finish(() => {
-              // Crash preserves last partial snapshot with stats.timedOut unchanged.
+              // Crash preserves last partial snapshot with stats.timedOut unchanged, marked truncated.
               if (lastPartial) {
-                codeResults.set(ext.installationKey, lastPartial);
+                codeResults.set(ext.installationKey, {
+                  ...lastPartial,
+                  stats: { ...lastPartial.stats, truncated: true },
+                });
+                coverageByExtension.set(ext.installationKey, {
+                  status: 'partial',
+                  reason: `Scan worker failed: ${msg.message}`,
+                });
+              } else {
+                coverageByExtension.set(ext.installationKey, {
+                  status: 'failed',
+                  reason: `Scan worker failed: ${msg.message}`,
+                });
               }
               diagnostics.push({
                 level: 'error',
@@ -367,7 +386,19 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
           const message = err instanceof Error ? err.message : String(err);
           finish(() => {
             if (lastPartial) {
-              codeResults.set(ext.installationKey, lastPartial);
+              codeResults.set(ext.installationKey, {
+                ...lastPartial,
+                stats: { ...lastPartial.stats, truncated: true },
+              });
+              coverageByExtension.set(ext.installationKey, {
+                status: 'partial',
+                reason: `Scan worker crashed: ${message}`,
+              });
+            } else {
+              coverageByExtension.set(ext.installationKey, {
+                status: 'failed',
+                reason: `Scan worker crashed: ${message}`,
+              });
             }
             diagnostics.push({
               level: 'error',
@@ -380,7 +411,19 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
           if (!settled) {
             finish(() => {
               if (lastPartial) {
-                codeResults.set(ext.installationKey, lastPartial);
+                codeResults.set(ext.installationKey, {
+                  ...lastPartial,
+                  stats: { ...lastPartial.stats, truncated: true },
+                });
+                coverageByExtension.set(ext.installationKey, {
+                  status: 'partial',
+                  reason: `Scan worker exited unexpectedly (${code}).`,
+                });
+              } else {
+                coverageByExtension.set(ext.installationKey, {
+                  status: 'failed',
+                  reason: `Scan worker exited unexpectedly (${code}).`,
+                });
               }
               diagnostics.push({
                 level: 'error',
@@ -422,6 +465,7 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
       manifestFindings: new Map(prepared.manifestEntries),
       graphFindings: new Map(prepared.graphEntries),
       codeResults,
+      coverageByExtension,
       intelFindings,
       enrich: { requests: enrichRequests, diagnostics: enrichDiagnostics },
       cachePath,
