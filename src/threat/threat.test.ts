@@ -6,7 +6,7 @@
  * All tests use mocked fetch or fixture adapters — zero real network requests.
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -23,7 +23,9 @@ import {
   CACHE_FILENAME,
   type CachePayload,
   commitCache,
+  MAX_CACHE_BYTES,
   METADATA_TTL_MS,
+  readCache,
 } from './cache';
 import { fetchHttpsJson } from './http';
 import {
@@ -34,7 +36,7 @@ import {
   type ThreatIntelAdapter,
 } from './index';
 import { createIsMaliciousAdapter } from './ismalicious';
-import { evaluateMetadataFindings } from './metadata';
+import { createMarketplaceMetadataAdapter, evaluateMetadataFindings } from './metadata';
 
 const TEST_KEY = Buffer.alloc(32, 7);
 const BLOCKLIST_URL = 'https://example.test/marketplace.json';
@@ -637,5 +639,69 @@ describe('Spec 05 — feed merge, retry, identity-only egress, metadata', () => 
     expect(keyedFetch).toHaveBeenCalledTimes(1);
     expect(res.findingsByExtension.get(extensionKey(ext.id))?.[0]?.code).toBe('KNOWN_MALICIOUS');
     expect(res.requests.map((r) => r.purpose).sort()).toEqual(['blocklist', 'threat-feed']);
+  });
+
+  it('rejectsOversizedCacheAndWritesWithMode0600', () => {
+    const dir = makeTempDir();
+    const payload: CachePayload = {
+      cacheVersion: 1,
+      payload: {
+        blocklist: { fetchedAt: FIXED_NOW.toISOString(), url: BLOCKLIST_URL, ids: [] },
+        metadata: {},
+      },
+    };
+    const written = commitCache(payload, dir, TEST_KEY);
+    expect(written).not.toBeNull();
+    if (process.platform !== 'win32' && written) {
+      expect(statSync(written).mode & 0o777).toBe(0o600);
+    }
+
+    const hugePath = join(dir, CACHE_FILENAME);
+    writeFileSync(hugePath, '', 'utf8');
+    truncateSync(hugePath, MAX_CACHE_BYTES + 1);
+    const diags: ScanDiagnostic[] = [];
+    expect(readCache(dir, TEST_KEY, diags)).toBeNull();
+    expect(diags.some((d) => d.message.includes('exceeds limit'))).toBe(true);
+  });
+
+  it('metadataAdapterBatchesLargeInventoriesAndKeepsSuccessfulBatches', async () => {
+    const ids = Array.from({ length: 55 }, (_, i) => ({
+      publisher: 'pub',
+      name: `ext${i}`,
+      version: '1.0.0',
+    }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                extensions: [
+                  {
+                    publisher: { publisherName: 'pub', isDomainVerified: true },
+                    extensionName: 'ext0',
+                    lastUpdated: FIXED_NOW.toISOString(),
+                    statistics: [{ statisticName: 'install', value: 5000 }],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response('bad request', { status: 400 }));
+
+    const adapter = createMarketplaceMetadataAdapter({
+      timeoutMs: 1000,
+      requests: [],
+      diagnostics: [],
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const out = await adapter.fetchMetadata(ids, new AbortController().signal);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(out.find((m) => m.extension.name === 'ext0')?.publisherVerified).toBe(true);
+    expect(out.find((m) => m.extension.name === 'ext54')?.publisherVerified).toBeNull();
   });
 });

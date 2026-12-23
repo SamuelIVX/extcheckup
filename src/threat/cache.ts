@@ -8,11 +8,12 @@
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MarketplaceMetadata, ScanDiagnostic } from '../types';
 
 export const CACHE_FILENAME = 'threat-cache.json';
+export const MAX_CACHE_BYTES = 10 * 1024 * 1024;
 export const BLOCKLIST_TTL_MS = 24 * 60 * 60 * 1_000;
 export const METADATA_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 
@@ -125,6 +126,23 @@ export function readCache(
   const filePath = join(cacheDir, CACHE_FILENAME);
   let rawText: string;
   try {
+    const fileStat = statSync(filePath);
+    if (!fileStat.isFile()) {
+      diagnostics.push({
+        level: 'warn',
+        message: 'Threat-intel cache is not a regular file; treating as empty.',
+        path: filePath,
+      });
+      return null;
+    }
+    if (fileStat.size > MAX_CACHE_BYTES) {
+      diagnostics.push({
+        level: 'warn',
+        message: `Threat-intel cache size (${fileStat.size} bytes) exceeds limit (${MAX_CACHE_BYTES} bytes); treating as empty.`,
+        path: filePath,
+      });
+      return null;
+    }
     rawText = readFileSync(filePath, 'utf8');
   } catch (err) {
     const code =
@@ -206,7 +224,7 @@ export function commitCache(
       payload: payload.payload,
       hmac,
     };
-    writeFileSync(tempPath, JSON.stringify(envelope), 'utf8');
+    writeFileSync(tempPath, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
     renameSync(tempPath, finalPath);
     return finalPath;
   } catch {

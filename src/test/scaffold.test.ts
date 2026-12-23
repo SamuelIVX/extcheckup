@@ -208,6 +208,20 @@ describe('Spec 01 — readConfig', () => {
     expect(result.diagnostics).toHaveLength(1);
     expect(result.diagnostics[0]?.message).toContain('extCheckup.export.directory');
   });
+
+  it('readConfigRejectsExcessiveUpperBounds', () => {
+    const result = readConfig({
+      'extCheckup.scan.maxFileBytes': 1e15,
+      'extCheckup.scan.maxFilesPerExtension': 9_999_999,
+      'extCheckup.scan.maxTotalBytesPerExtension': 1e15,
+      'extCheckup.scan.timeoutMs': 9_999_999,
+    });
+    expect(result.config.maxFileBytes).toBe(DEFAULT_CONFIG.maxFileBytes);
+    expect(result.config.maxFilesPerExtension).toBe(DEFAULT_CONFIG.maxFilesPerExtension);
+    expect(result.config.maxTotalBytesPerExtension).toBe(DEFAULT_CONFIG.maxTotalBytesPerExtension);
+    expect(result.config.timeoutMs).toBe(DEFAULT_CONFIG.timeoutMs);
+    expect(result.diagnostics).toHaveLength(4);
+  });
 });
 
 describe('Spec 01 — extension activation and stubs', () => {
