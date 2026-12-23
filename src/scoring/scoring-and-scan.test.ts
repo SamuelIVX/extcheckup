@@ -471,4 +471,137 @@ describe('Spec 06 — finalizeScan & runScan', () => {
       } as unknown as vscode.WorkspaceConfiguration);
     }
   });
+
+  it('coverageModelSurfacesUnscannedAndPartialExtensionsDespiteThreshold', async () => {
+    const { renderReportHtml, renderReportMarkdown } = await import('../report');
+    const unscanned = makeExt('pub', 'unscanned', '1.0.0');
+    const partial = makeExt('pub', 'partial', '1.0.0');
+
+    const report = finalizeScan({
+      config: { ...DEFAULT_CONFIG, severityThreshold: 'critical' },
+      toolVersion: 'test',
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      roots: [],
+      extensions: [unscanned, partial],
+      manifestFindings: new Map(),
+      graphFindings: new Map(),
+      codeResults: new Map([
+        [
+          partial.installationKey,
+          {
+            findings: [],
+            diagnostics: [],
+            stats: {
+              filesRead: 1,
+              filesSkipped: 0,
+              filesSkippedLowerBound: false,
+              bytesRead: 10,
+              truncated: true,
+              timedOut: true,
+            },
+          },
+        ],
+      ]),
+      intelFindings: new Map([
+        [
+          extensionKey(partial.id),
+          [
+            {
+              code: 'THREAT_INTEL_UNKNOWN',
+              severity: 'info',
+              title: 'Unknown',
+              detail: 'Unavailable',
+              source: 'threat-intel',
+            },
+          ],
+        ],
+      ]),
+      enrich: { requests: [], diagnostics: [] },
+      threatIntelRequested: true,
+      metadataRequested: false,
+      diagnostics: [],
+    });
+
+    expect(report.coverage).toEqual({
+      status: 'partial',
+      complete: 0,
+      partial: 1,
+      failed: 0,
+      notStarted: 1,
+      timedOut: 1,
+    });
+    expect(report.extensions).toHaveLength(2);
+    expect(
+      report.extensions.find((e) => e.extension.id.name === 'unscanned')?.coverage?.status,
+    ).toBe('not-started');
+    expect(report.extensions.find((e) => e.extension.id.name === 'partial')?.coverage?.status).toBe(
+      'partial',
+    );
+
+    const md = renderReportMarkdown(report);
+    expect(md).toContain('**Audit status: PARTIAL**');
+    expect(md).toContain('[NOT-STARTED]');
+    expect(md).toContain('[INTEL UNKNOWN]');
+
+    const html = renderReportHtml(report, { nonce: 'abc', cspSource: 'vscode-webview://test' });
+    expect(html).toContain('Audit status: PARTIAL');
+    expect(html).toContain('not-started');
+    expect(html).toContain('intel: unknown');
+  });
+
+  it('coverageMarksUnreadableRootAndIoFailureAsIncomplete', () => {
+    const ext = makeExt('pub', 'iofail', '1.0.0');
+    const report = finalizeScan({
+      config: DEFAULT_CONFIG,
+      toolVersion: 'test',
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      roots: [],
+      extensions: [ext],
+      manifestFindings: new Map(),
+      graphFindings: new Map(),
+      codeResults: new Map([
+        [
+          ext.installationKey,
+          {
+            findings: [],
+            diagnostics: [
+              { level: 'warn', message: 'Skipping unreadable file during scan: EACCES' },
+            ],
+            stats: {
+              filesRead: 0,
+              filesSkipped: 1,
+              filesSkippedLowerBound: false,
+              bytesRead: 0,
+              truncated: false,
+              timedOut: false,
+            },
+          },
+        ],
+      ]),
+      intelFindings: new Map(),
+      enrich: { requests: [], diagnostics: [] },
+      threatIntelRequested: false,
+      metadataRequested: false,
+      diagnostics: [{ level: 'warn', message: 'Could not read extensions root: EACCES' }],
+    });
+    expect(report.coverage?.status).toBe('partial');
+    expect(report.extensions[0]?.coverage?.status).toBe('partial');
+
+    const emptyFailedRoot = finalizeScan({
+      config: DEFAULT_CONFIG,
+      toolVersion: 'test',
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      roots: [],
+      extensions: [],
+      manifestFindings: new Map(),
+      graphFindings: new Map(),
+      codeResults: new Map(),
+      intelFindings: new Map(),
+      enrich: { requests: [], diagnostics: [] },
+      threatIntelRequested: false,
+      metadataRequested: false,
+      diagnostics: [{ level: 'warn', message: 'Could not read extensions root: EACCES' }],
+    });
+    expect(emptyFailedRoot.coverage?.status).toBe('partial');
+  });
 });

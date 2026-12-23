@@ -106,14 +106,28 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
           })
           .join('')}</ul>`;
 
+  const covBadge =
+    risk.coverage && risk.coverage.status !== 'complete'
+      ? `<span class="badge sev-medium">${escapeHtml(risk.coverage.status)}</span>`
+      : '';
+  const intelBadge = risk.findings.some((f) => f.code === 'THREAT_INTEL_UNKNOWN')
+    ? '<span class="badge sev-info">intel: unknown</span>'
+    : '';
+  const covReason =
+    risk.coverage && risk.coverage.status !== 'complete' && risk.coverage.reason
+      ? `<p class="muted">Coverage (${escapeHtml(risk.coverage.status)}): ${escapeHtml(risk.coverage.reason)}</p>`
+      : '';
+
   return `
   <article class="ext-card" data-severity="${escapeHtml(risk.severity)}" data-search="${escapeHtml(searchKey)}">
     <div class="ext-header">
       <div>
         <span class="badge sev-${escapeHtml(risk.severity)}">${escapeHtml(risk.severity)}</span>
+        ${covBadge}${intelBadge}
         <span class="score">${risk.score}/100</span>
         <h3 class="ext-title">${escapeHtml(extension.displayName)}</h3>
         <div class="muted">${escapeHtml(fullId)} · ${escapeHtml(extension.fork)}</div>
+        ${covReason}
         ${extension.description ? `<p class="desc">${escapeHtml(extension.description)}</p>` : ''}
       </div>
       <button type="button" class="toggle-btn" aria-expanded="false" aria-controls="${detailId}">Details</button>
@@ -163,6 +177,13 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
           })
           .join('')}</ul>`;
 
+  const statusBanner = report.coverage
+    ? `<section class="card status-banner status-${escapeHtml(report.coverage.status)}" role="status" aria-label="Overall audit status">
+      <strong>Audit status: ${escapeHtml(report.coverage.status.toUpperCase())}</strong>
+      — complete: ${report.coverage.complete}, partial: ${report.coverage.partial}, failed: ${report.coverage.failed}, not-started: ${report.coverage.notStarted}, timed-out: ${report.coverage.timedOut}
+    </section>`
+    : '';
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -207,6 +228,10 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
     .evidence code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
     .findings li { margin-bottom: 0.5rem; }
     .empty { font-style: italic; }
+    .status-banner { border-left-width: 4px; }
+    .status-complete { border-left-color: var(--vscode-testing-iconPassed, #1a7f37); }
+    .status-partial { border-left-color: var(--vscode-editorWarning-foreground, #9a6700); }
+    .status-failed { border-left-color: var(--vscode-errorForeground, #cf222e); }
     @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
   </style>
 </head>
@@ -220,6 +245,7 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
     <button type="button" id="export-btn">Export report</button>
   </header>
   <main>
+    ${statusBanner}
     ${renderActivity(report)}
     <section aria-labelledby="extensions-heading">
       <h2 id="extensions-heading">Extensions</h2>

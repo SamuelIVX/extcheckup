@@ -148,12 +148,29 @@ export interface RiskReason {
   readonly contribution: number; // points added to score
 }
 
+export type ScanCoverageStatus = 'complete' | 'partial' | 'failed' | 'not-started';
+
+export interface ScanCoverage {
+  readonly status: ScanCoverageStatus;
+  readonly reason?: string;
+}
+
+export interface ScanCoverageSummary {
+  readonly status: 'complete' | 'partial' | 'failed';
+  readonly complete: number;
+  readonly partial: number;
+  readonly failed: number;
+  readonly notStarted: number;
+  readonly timedOut: number;
+}
+
 export interface ExtensionRisk {
   readonly extension: InstalledExtension;
   readonly score: number; // 0..100
   readonly severity: Severity;
   readonly findings: readonly Finding[];
   readonly reasons: readonly RiskReason[];
+  readonly coverage?: ScanCoverage;
 }
 
 export interface ScanDiagnostic {
@@ -189,4 +206,5 @@ export interface ScanReport {
   readonly summary: { readonly total: number } & Record<Severity, number>;
   readonly activity: ScanActivity;
   readonly diagnostics: readonly ScanDiagnostic[];
+  readonly coverage?: ScanCoverageSummary;
 }
