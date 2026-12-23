@@ -472,6 +472,8 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
       threatIntelRequested: prepared.threatIntelRequested,
       metadataRequested: prepared.metadataRequested,
       diagnostics,
+      inventoryFailures: prepared.inventoryFailures,
+      unindexedCandidates: prepared.unindexedCandidates,
     });
   } finally {
     cancelDisposable?.dispose();

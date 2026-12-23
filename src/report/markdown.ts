@@ -149,6 +149,26 @@ export function renderReportMarkdown(report: ScanReport): string {
     }
   }
 
+  if (report.inventoryFailures && report.inventoryFailures.length > 0) {
+    lines.push('');
+    lines.push('## Inventory failures');
+    for (const fail of report.inventoryFailures) {
+      lines.push(
+        `- [${escapeMarkdown(fail.fork)}] ${escapeMarkdown(fail.path)} — ${escapeMarkdown(fail.reason)}`,
+      );
+    }
+  }
+
+  if (report.unindexedCandidates && report.unindexedCandidates.length > 0) {
+    lines.push('');
+    lines.push('## Unindexed / excluded directories');
+    for (const cand of report.unindexedCandidates) {
+      lines.push(
+        `- [${escapeMarkdown(cand.reason)}] ${escapeMarkdown(cand.dirName)} (${escapeMarkdown(cand.fork)}, ${escapeMarkdown(cand.path)})`,
+      );
+    }
+  }
+
   lines.push('## Diagnostics');
   if (report.diagnostics.length === 0) {
     lines.push('- none');

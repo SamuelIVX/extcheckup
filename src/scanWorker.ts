@@ -31,11 +31,13 @@ import {
   extensionKey,
   type Finding,
   type InstalledExtension,
+  type InventoryFailure,
   type MarketplaceMetadata,
   type NetworkRequest,
   type ScanDiagnostic,
   type ScannedRoot,
   type ThreatMatch,
+  type UnindexedCandidate,
 } from './types';
 
 export interface SerializedThreatIntelFixture {
@@ -69,6 +71,8 @@ export interface PreparedScan {
   readonly threatIntelRequested: boolean;
   readonly metadataRequested: boolean;
   readonly diagnostics: readonly ScanDiagnostic[];
+  readonly inventoryFailures?: readonly InventoryFailure[];
+  readonly unindexedCandidates?: readonly UnindexedCandidate[];
 }
 
 export interface SerializedEnrichPartial {
@@ -210,6 +214,8 @@ async function runTask(task: WorkerTask): Promise<void> {
           ...builtGraph.diagnostics,
           ...graphAnalysis.diagnostics,
         ],
+        inventoryFailures: discovered.failures,
+        unindexedCandidates: discovered.unindexed,
       },
     });
     return;

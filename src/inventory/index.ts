@@ -13,8 +13,10 @@ import {
   type EditorFork,
   extensionKey,
   type InstalledExtension,
+  type InventoryFailure,
   type ScanDiagnostic,
   type ScannedRoot,
+  type UnindexedCandidate,
 } from '../types';
 import { parseExtensionsJson, type StateFileEntry } from './extensions-json';
 import { loadExtension, MAX_STATE_FILE_BYTES, readContainedFile } from './manifest';
@@ -32,6 +34,8 @@ export interface DiscoverResult {
   readonly extensions: readonly InstalledExtension[];
   readonly roots: readonly ScannedRoot[];
   readonly diagnostics: readonly ScanDiagnostic[];
+  readonly failures?: readonly InventoryFailure[];
+  readonly unindexed?: readonly UnindexedCandidate[];
 }
 
 function isEnoent(err: unknown): boolean {
@@ -148,6 +152,7 @@ async function scanViaStateEntries(
   rootRealPath: string,
   fork: EditorFork,
   diagnostics: ScanDiagnostic[],
+  failures: InventoryFailure[],
 ): Promise<InstalledExtension[]> {
   const byKey = new Map<string, InstalledExtension>();
   for (const entry of entries) {
@@ -166,15 +171,73 @@ async function scanViaStateEntries(
       if (!byKey.has(ext.installationKey)) {
         byKey.set(ext.installationKey, ext);
       }
+    } else {
+      failures.push({
+        path: entry.resolvedDir,
+        rootPath: rootRealPath,
+        fork,
+        reason: loaded.diagnostics.at(-1)?.message ?? 'Failed to load extension manifest.',
+      });
     }
   }
   return [...byKey.values()];
+}
+
+async function reconcileRootDirs(
+  rootRealPath: string,
+  fork: EditorFork,
+  indexedDirs: ReadonlySet<string>,
+  diagnostics: ScanDiagnostic[],
+  unindexed: UnindexedCandidate[],
+): Promise<void> {
+  let dirents: Dirent[];
+  try {
+    dirents = await readdir(rootRealPath, { withFileTypes: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    diagnostics.push({
+      level: 'warn',
+      message: `Could not reconcile extensions root: ${message}`,
+      path: rootRealPath,
+    });
+    return;
+  }
+
+  const obsolete = await readObsoleteSet(rootRealPath, diagnostics);
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory() && !dirent.isSymbolicLink()) {
+      continue;
+    }
+    const dirName = dirent.name;
+    if (parseDirNameCandidates(dirName).length === 0) {
+      continue;
+    }
+    const candidatePath = join(rootRealPath, dirName);
+    let candidateReal = candidatePath;
+    try {
+      candidateReal = await realpath(candidatePath);
+    } catch {
+      // Keep raw candidate path for reporting unindexed/broken directory.
+    }
+    if (indexedDirs.has(candidateReal)) {
+      continue;
+    }
+    unindexed.push({
+      dirName,
+      path: candidatePath,
+      rootPath: rootRealPath,
+      fork,
+      reason: obsolete.has(dirName) ? 'obsolete' : 'unindexed',
+    });
+  }
 }
 
 async function scanViaFallbackDirs(
   rootRealPath: string,
   fork: EditorFork,
   diagnostics: ScanDiagnostic[],
+  failures: InventoryFailure[],
+  unindexed: UnindexedCandidate[],
 ): Promise<InstalledExtension[]> {
   let dirents: Dirent[];
   try {
@@ -220,6 +283,12 @@ async function scanViaFallbackDirs(
     const loaded = await loadExtension(candidateDir, rootRealPath, fork);
     diagnostics.push(...loaded.diagnostics);
     if (!loaded.extension) {
+      failures.push({
+        path: candidateDir,
+        rootPath: rootRealPath,
+        fork,
+        reason: loaded.diagnostics.at(-1)?.message ?? 'Failed to load extension manifest.',
+      });
       continue;
     }
 
@@ -262,6 +331,16 @@ async function scanViaFallbackDirs(
     const best = sorted[0];
     if (best) {
       kept.push(best);
+      for (const excluded of sorted.slice(1)) {
+        const dirName = excluded.installDir.split(/[\\/]/).at(-1) ?? excluded.installDir;
+        unindexed.push({
+          dirName,
+          path: excluded.installDir,
+          rootPath: rootRealPath,
+          fork,
+          reason: 'older-version',
+        });
+      }
       diagnostics.push({
         level: 'warn',
         message: `Multiple versions of "${logicalId}" found in fallback scan (${versions.map((v) => v.id.version).join(', ')}); keeping ${best.id.version}.`,
@@ -297,6 +376,8 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
   }
 
   const diagnostics: ScanDiagnostic[] = [];
+  const failures: InventoryFailure[] = [];
+  const unindexed: UnindexedCandidate[] = [];
   const scannedRoots: ScannedRoot[] = [];
   const groupedRoots = new Map<
     string,
@@ -377,18 +458,37 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
 
     const foundByKey = new Map<string, InstalledExtension>();
     if (defaultParsed.ok) {
+      const allStateEntries = [...defaultEntries, ...profileEntries];
       const fromState = await scanViaStateEntries(
-        [...defaultEntries, ...profileEntries],
+        allStateEntries,
         rootReal,
         primaryFork,
         diagnostics,
+        failures,
       );
       for (const ext of fromState) {
         foundByKey.set(ext.installationKey, ext);
       }
+      // Include every accepted state entry path (even malformed manifests) so
+      // reconciliation does not double-report an inventory failure as unindexed.
+      const indexedDirs = new Set<string>();
+      for (const entry of allStateEntries) {
+        try {
+          indexedDirs.add(await realpath(entry.resolvedDir));
+        } catch {
+          indexedDirs.add(entry.resolvedDir);
+        }
+      }
+      await reconcileRootDirs(rootReal, primaryFork, indexedDirs, diagnostics, unindexed);
     } else {
       // A valid profile file must not suppress directory fallback when default extensions.json fails.
-      const fromFallback = await scanViaFallbackDirs(rootReal, primaryFork, diagnostics);
+      const fromFallback = await scanViaFallbackDirs(
+        rootReal,
+        primaryFork,
+        diagnostics,
+        failures,
+        unindexed,
+      );
       for (const ext of fromFallback) {
         foundByKey.set(ext.installationKey, ext);
       }
@@ -398,10 +498,21 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
           rootReal,
           primaryFork,
           diagnostics,
+          failures,
         );
+        const restoredDirs = new Set<string>();
         for (const ext of fromProfiles) {
           if (!foundByKey.has(ext.installationKey)) {
             foundByKey.set(ext.installationKey, ext);
+            restoredDirs.add(ext.installDir);
+          }
+        }
+        if (restoredDirs.size > 0) {
+          for (let i = unindexed.length - 1; i >= 0; i--) {
+            const cand = unindexed[i];
+            if (cand && cand.reason === 'older-version' && restoredDirs.has(cand.path)) {
+              unindexed.splice(i, 1);
+            }
           }
         }
       }
@@ -428,5 +539,5 @@ export async function discoverExtensions(options: DiscoverOptions = {}): Promise
     return compareStrings(a.installationKey, b.installationKey);
   });
 
-  return { extensions, roots: scannedRoots, diagnostics };
+  return { extensions, roots: scannedRoots, diagnostics, failures, unindexed };
 }
