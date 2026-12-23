@@ -197,6 +197,21 @@ export interface ScanActivity {
   readonly metadataRequested: boolean;
 }
 
+export interface InventoryFailure {
+  readonly path: string;
+  readonly rootPath: string;
+  readonly fork: EditorFork;
+  readonly reason: string;
+}
+
+export interface UnindexedCandidate {
+  readonly dirName: string;
+  readonly path: string;
+  readonly rootPath: string;
+  readonly fork: EditorFork;
+  readonly reason: 'unindexed' | 'obsolete' | 'older-version';
+}
+
 export interface ScanReport {
   readonly generatedAt: string; // ISO
   readonly toolVersion: string;
@@ -207,4 +222,6 @@ export interface ScanReport {
   readonly activity: ScanActivity;
   readonly diagnostics: readonly ScanDiagnostic[];
   readonly coverage?: ScanCoverageSummary;
+  readonly inventoryFailures?: readonly InventoryFailure[];
+  readonly unindexedCandidates?: readonly UnindexedCandidate[];
 }

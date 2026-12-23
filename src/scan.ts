@@ -24,12 +24,14 @@ import {
   extensionKey,
   type Finding,
   type InstalledExtension,
+  type InventoryFailure,
   type ScanCoverage,
   type ScanCoverageSummary,
   type ScanDiagnostic,
   type ScannedRoot,
   type ScanReport,
   type Severity,
+  type UnindexedCandidate,
 } from './types';
 
 export interface RunScanOptions {
@@ -65,6 +67,8 @@ export interface ScanPhaseOutput {
   readonly threatIntelRequested: boolean;
   readonly metadataRequested: boolean;
   readonly diagnostics: readonly ScanDiagnostic[];
+  readonly inventoryFailures?: readonly InventoryFailure[];
+  readonly unindexedCandidates?: readonly UnindexedCandidate[];
 }
 
 function compareStrings(a: string, b: string): number {
@@ -114,8 +118,17 @@ export function classifyCodeCoverage(result: ScanResult): ScanCoverage {
   if (result.stats.truncated) {
     return { status: 'partial', reason: 'Static scan hit a resource cap.' };
   }
-  if (result.diagnostics.some((d) => d.message.startsWith('Skipping unreadable file'))) {
-    return { status: 'partial', reason: 'One or more candidate files could not be read.' };
+  if (
+    result.diagnostics.some(
+      (d) =>
+        d.message.startsWith('Skipping unreadable file') ||
+        d.message.startsWith('Could not read directory during scan:'),
+    )
+  ) {
+    return {
+      status: 'partial',
+      reason: 'One or more candidate files or directories could not be read.',
+    };
   }
   return { status: 'complete' };
 }
@@ -195,9 +208,18 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
       (risk.coverage !== undefined && risk.coverage.status !== 'complete'),
   );
 
-  const hasDiscoveryOrErrorDiag = diagnostics.some(
-    (d) => d.level === 'error' || d.message.startsWith('Could not read extensions root:'),
-  );
+  const inventoryFailures = output.inventoryFailures ?? [];
+  const unindexedCandidates = output.unindexedCandidates ?? [];
+  const hasDiscoveryOrErrorDiag =
+    inventoryFailures.length > 0 ||
+    diagnostics.some(
+      (d) =>
+        d.level === 'error' ||
+        d.message.startsWith('Could not read extensions root:') ||
+        d.message.startsWith('Could not access extensions root:') ||
+        d.message.startsWith('Could not reconcile extensions root:') ||
+        d.message.startsWith('Could not read profiles directory:'),
+    );
   const overallStatus: ScanCoverageSummary['status'] =
     failedCount > 0 && completeCount === 0 && partialCount === 0
       ? 'failed'
@@ -257,6 +279,8 @@ export function finalizeScan(output: ScanPhaseOutput): ScanReport {
     },
     diagnostics,
     coverage: coverageSummary,
+    ...(inventoryFailures.length > 0 ? { inventoryFailures } : {}),
+    ...(unindexedCandidates.length > 0 ? { unindexedCandidates } : {}),
   };
 }
 
@@ -526,5 +550,7 @@ export async function runScan(options: RunScanOptions): Promise<ScanReport> {
     threatIntelRequested,
     metadataRequested,
     diagnostics,
+    inventoryFailures: discovered.failures,
+    unindexedCandidates: discovered.unindexed,
   });
 }

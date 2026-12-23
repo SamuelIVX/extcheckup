@@ -3,14 +3,22 @@
  * parsing, path containment, semver ordering, and profile unioning.
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { extensionKey } from '../types';
 import { uriObjectToFsPath } from './extensions-json';
 import { discoverExtensions } from './index';
-import { isInside } from './manifest';
+import { isInside, loadExtension } from './manifest';
 import { compareVersions, parseDirNameCandidates } from './package-info';
 import { defaultRoots, profileStateDirs } from './roots';
 
@@ -772,5 +780,91 @@ describe('Spec 02 — discoverExtensions', () => {
         (d) => d.level === 'warn' && d.message.includes('not a regular file'),
       ),
     ).toBe(true);
+  });
+
+  it('malformedManifestRecordedInInventoryFailures', async () => {
+    const root = makeTempDir();
+    const broken = join(root, 'pub.broken-1.0.0');
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, 'package.json'), '{not valid json', 'utf8');
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions).toHaveLength(0);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures?.[0]?.path).toBe(realpathSync(broken));
+  });
+
+  it('reconcilesUnindexedDirsWhenDefaultExtensionsJsonIsValid', async () => {
+    const root = makeTempDir();
+    const indexedDir = writeExt(root, 'pub.indexed-1.0.0', {
+      publisher: 'pub',
+      name: 'indexed',
+      version: '1.0.0',
+    });
+    writeExt(root, 'pub.extra-1.0.0', {
+      publisher: 'pub',
+      name: 'extra',
+      version: '1.0.0',
+    });
+    writeFileSync(
+      join(root, 'extensions.json'),
+      JSON.stringify([
+        {
+          identifier: { id: 'pub.indexed' },
+          version: '1.0.0',
+          location: { scheme: 'file', path: indexedDir },
+        },
+      ]),
+      'utf8',
+    );
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.name)).toEqual(['indexed']);
+    expect(result.unindexed?.map((u) => [u.dirName, u.reason])).toEqual([
+      ['pub.extra-1.0.0', 'unindexed'],
+    ]);
+  });
+
+  it('directoryMainEntryRejectedAndMixedManifestArrayWarned', async () => {
+    const root = makeTempDir();
+    const extDir = writeExt(root, 'pub.dirmain-1.0.0', {
+      publisher: 'pub',
+      name: 'dirmain',
+      version: '1.0.0',
+      main: './dist',
+      extensionDependencies: ['pub.valid', 42],
+    });
+    mkdirSync(join(extDir, 'dist'), { recursive: true });
+
+    const loaded = await loadExtension(extDir, realpathSync(root), 'custom');
+    expect(loaded.extension).not.toBeNull();
+    expect(loaded.extension?.mainEntry).toBeNull();
+    expect(loaded.extension?.manifest.extensionDependencies).toEqual(['pub.valid']);
+    expect(loaded.diagnostics.some((d) => d.message.includes('not a regular file'))).toBe(true);
+    expect(loaded.diagnostics.some((d) => d.message.includes('non-string element'))).toBe(true);
+  });
+
+  it('fallbackRecordsExcludedOlderVersions', async () => {
+    const root = makeTempDir();
+    writeExt(root, 'pub.multi-1.0.0', { publisher: 'pub', name: 'multi', version: '1.0.0' });
+    writeExt(root, 'pub.multi-2.0.0', { publisher: 'pub', name: 'multi', version: '2.0.0' });
+
+    const result = await discoverExtensions({
+      homeDir: '',
+      env: {},
+      defaultRoots: [{ path: root, fork: 'custom' }],
+    });
+    expect(result.extensions.map((e) => e.id.version)).toEqual(['2.0.0']);
+    expect(result.unindexed?.map((u) => [u.dirName, u.reason])).toEqual([
+      ['pub.multi-1.0.0', 'older-version'],
+    ]);
   });
 });

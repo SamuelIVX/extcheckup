@@ -167,6 +167,32 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
     extensionsBody = report.extensions.map((risk, idx) => renderExtensionCard(risk, idx)).join('');
   }
 
+  const invFailuresHtml =
+    report.inventoryFailures && report.inventoryFailures.length > 0
+      ? `<section class="card" aria-labelledby="inv-failures-heading">
+      <h2 id="inv-failures-heading">Inventory failures (${report.inventoryFailures.length})</h2>
+      <ul>${report.inventoryFailures
+        .map(
+          (f) =>
+            `<li><strong>[${escapeHtml(f.fork)}]</strong> <code>${escapeHtml(f.path)}</code> — ${escapeHtml(f.reason)}</li>`,
+        )
+        .join('')}</ul>
+    </section>`
+      : '';
+
+  const unindexedHtml =
+    report.unindexedCandidates && report.unindexedCandidates.length > 0
+      ? `<section class="card" aria-labelledby="unindexed-heading">
+      <h2 id="unindexed-heading">Unindexed / excluded directories (${report.unindexedCandidates.length})</h2>
+      <ul>${report.unindexedCandidates
+        .map(
+          (c) =>
+            `<li><strong>[${escapeHtml(c.reason)}]</strong> <code>${escapeHtml(c.dirName)}</code> (${escapeHtml(c.fork)}, <code>${escapeHtml(c.path)}</code>)</li>`,
+        )
+        .join('')}</ul>
+    </section>`
+      : '';
+
   const diagnosticsHtml =
     report.diagnostics.length === 0
       ? '<p class="muted">No diagnostics.</p>'
@@ -257,6 +283,8 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
       <p id="result-count" class="muted" aria-live="polite">Showing ${report.extensions.length} of ${report.extensions.length} extension(s).</p>
       <div id="extension-list">${extensionsBody}</div>
     </section>
+    ${invFailuresHtml}
+    ${unindexedHtml}
     <section class="card" aria-labelledby="diagnostics-heading">
       <h2 id="diagnostics-heading">Diagnostics</h2>
       ${diagnosticsHtml}

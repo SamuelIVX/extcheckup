@@ -112,15 +112,39 @@ function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
-function asStringArray(value: unknown): readonly string[] | undefined {
+function asStringArray(
+  value: unknown,
+  fieldName: string,
+  diagnostics: ScanDiagnostic[],
+  manifestPath: string,
+): readonly string[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
   }
-  const items = value.filter((item): item is string => typeof item === 'string');
+  const items: string[] = [];
+  let invalidCount = 0;
+  for (const item of value) {
+    if (typeof item === 'string') {
+      items.push(item);
+    } else {
+      invalidCount++;
+    }
+  }
+  if (invalidCount > 0) {
+    diagnostics.push({
+      level: 'warn',
+      message: `Manifest field "${fieldName}" contained ${invalidCount} non-string element(s); ignoring invalid entries.`,
+      path: manifestPath,
+    });
+  }
   return items;
 }
 
-function parseManifest(raw: unknown): ExtensionManifest | null {
+function parseManifest(
+  raw: unknown,
+  diagnostics: ScanDiagnostic[],
+  manifestPath: string,
+): ExtensionManifest | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return null;
   }
@@ -162,10 +186,20 @@ function parseManifest(raw: unknown): ExtensionManifest | null {
     displayName: typeof obj.displayName === 'string' ? obj.displayName : undefined,
     description: typeof obj.description === 'string' ? obj.description : undefined,
     engines,
-    activationEvents: asStringArray(obj.activationEvents),
+    activationEvents: asStringArray(
+      obj.activationEvents,
+      'activationEvents',
+      diagnostics,
+      manifestPath,
+    ),
     main: typeof obj.main === 'string' ? obj.main : undefined,
-    extensionDependencies: asStringArray(obj.extensionDependencies),
-    extensionPack: asStringArray(obj.extensionPack),
+    extensionDependencies: asStringArray(
+      obj.extensionDependencies,
+      'extensionDependencies',
+      diagnostics,
+      manifestPath,
+    ),
+    extensionPack: asStringArray(obj.extensionPack, 'extensionPack', diagnostics, manifestPath),
     repository,
     license: typeof obj.license === 'string' ? obj.license : undefined,
   };
@@ -252,7 +286,7 @@ export async function loadExtension(
     return { extension: null, diagnostics };
   }
 
-  const manifest = parseManifest(rawJson);
+  const manifest = parseManifest(rawJson, diagnostics, manifestReal);
   if (!manifest) {
     diagnostics.push({
       level: 'error',
@@ -282,9 +316,32 @@ export async function loadExtension(
             path: manifestReal,
           });
         } else {
-          mainEntry = mainReal;
+          const mainStat = await stat(mainReal);
+          if (!mainStat.isFile()) {
+            diagnostics.push({
+              level: 'warn',
+              message: `Ignoring main entry "${manifest.main}" because it is not a regular file.`,
+              path: mainReal,
+            });
+          } else {
+            mainEntry = mainReal;
+          }
         }
-      } catch {
+      } catch (err) {
+        if (!isEnoent(err)) {
+          const message = err instanceof Error ? err.message : String(err);
+          diagnostics.push({
+            level: 'warn',
+            message: `Ignoring unreadable main entry "${manifest.main}": ${message}`,
+            path: manifestReal,
+          });
+        } else {
+          diagnostics.push({
+            level: 'warn',
+            message: `Ignoring missing main entry "${manifest.main}".`,
+            path: manifestReal,
+          });
+        }
         mainEntry = null;
       }
     }
