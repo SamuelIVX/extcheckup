@@ -126,6 +126,7 @@ export function createMarketplaceMetadataAdapter(options: {
         ...new Set(extensions.map((e) => `${e.publisher.toLowerCase()}.${e.name.toLowerCase()}`)),
       ];
       const byId = new Map<string, GalleryExtension>();
+      const succeededIds = new Set<string>();
       let anyBatchSucceeded = false;
 
       for (let i = 0; i < uniqueIds.length; i += METADATA_BATCH_SIZE) {
@@ -175,6 +176,9 @@ export function createMarketplaceMetadataAdapter(options: {
         }
 
         anyBatchSucceeded = true;
+        for (const id of batch) {
+          succeededIds.add(id);
+        }
         for (const item of items) {
           const pub = item.publisher?.publisherName?.toLowerCase();
           const name = item.extensionName?.toLowerCase();
@@ -189,21 +193,27 @@ export function createMarketplaceMetadataAdapter(options: {
         return [];
       }
 
-      return extensions.map((ext) => {
-        const item = byId.get(
-          JSON.stringify([ext.publisher.toLowerCase(), ext.name.toLowerCase()]),
-        );
-        return {
-          extension: ext,
-          publisherVerified:
-            typeof item?.publisher?.isDomainVerified === 'boolean'
-              ? item.publisher.isDomainVerified
-              : null,
-          lastUpdated: typeof item?.lastUpdated === 'string' ? item.lastUpdated : null,
-          installCount: extractStat(item?.statistics, 'install'),
-          averageRating: extractStat(item?.statistics, 'averagerating'),
-        };
-      });
+      // Emit records only for IDs covered by a successful batch so failed/aborted
+      // batches are never cached as resolved null metadata.
+      return extensions
+        .filter((ext) =>
+          succeededIds.has(`${ext.publisher.toLowerCase()}.${ext.name.toLowerCase()}`),
+        )
+        .map((ext) => {
+          const item = byId.get(
+            JSON.stringify([ext.publisher.toLowerCase(), ext.name.toLowerCase()]),
+          );
+          return {
+            extension: ext,
+            publisherVerified:
+              typeof item?.publisher?.isDomainVerified === 'boolean'
+                ? item.publisher.isDomainVerified
+                : null,
+            lastUpdated: typeof item?.lastUpdated === 'string' ? item.lastUpdated : null,
+            installCount: extractStat(item?.statistics, 'install'),
+            averageRating: extractStat(item?.statistics, 'averagerating'),
+          };
+        });
     },
   };
 }

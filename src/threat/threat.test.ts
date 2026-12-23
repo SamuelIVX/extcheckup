@@ -701,7 +701,14 @@ describe('Spec 05 — feed merge, retry, identity-only egress, metadata', () => 
     });
     const out = await adapter.fetchMetadata(ids, new AbortController().signal);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    const requestedIds = fetchMock.mock.calls.flatMap((call) => {
+      const body = JSON.parse((call[1] as RequestInit).body as string) as {
+        filters: { criteria: { value: string }[] }[];
+      };
+      return body.filters[0]?.criteria.map((c) => c.value) ?? [];
+    });
+    expect(requestedIds).toEqual(ids.map((e) => `${e.publisher}.${e.name}`));
     expect(out.find((m) => m.extension.name === 'ext0')?.publisherVerified).toBe(true);
-    expect(out.find((m) => m.extension.name === 'ext54')?.publisherVerified).toBeNull();
+    expect(out.find((m) => m.extension.name === 'ext54')).toBeUndefined();
   });
 });
