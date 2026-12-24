@@ -4,6 +4,8 @@
 
 import { sortFindings } from '../analysis/rules-manifest';
 import type {
+  AssessmentLabel,
+  CapabilityLevel,
   ExtensionRisk,
   Finding,
   FindingCode,
@@ -14,6 +16,38 @@ import type {
 import { evaluateEscalation } from './escalate';
 import { CODE_REASONS } from './reasons';
 import { CODE_WEIGHTS } from './weights';
+
+const CAPABILITY_ONLY_MAX_SCORE = 54;
+
+const HIGH_CAPABILITY_CODES: readonly FindingCode[] = [
+  'CHILD_PROCESS',
+  'READS_SENSITIVE_PATH',
+  'CRYPTO_DECRYPT',
+  'WASM_INSTANTIATE',
+];
+
+const MEDIUM_CAPABILITY_CODES: readonly FindingCode[] = [
+  'EVAL',
+  'NEW_FUNCTION',
+  'DYNAMIC_REQUIRE',
+  'NETWORK_REQUEST',
+  'HARDCODED_IP',
+  'BASE64_BLOB',
+  'FS_WRITE',
+];
+
+function computeCapabilityLevel(codes: ReadonlySet<FindingCode>): CapabilityLevel {
+  if (
+    HIGH_CAPABILITY_CODES.some((c) => codes.has(c)) ||
+    ((codes.has('EVAL') || codes.has('NEW_FUNCTION')) && codes.has('NETWORK_REQUEST'))
+  ) {
+    return 'high';
+  }
+  if (MEDIUM_CAPABILITY_CODES.some((c) => codes.has(c))) {
+    return 'medium';
+  }
+  return 'low';
+}
 
 export const SEVERITY_RANK: Readonly<Record<Severity, number>> = {
   critical: 5,
@@ -67,6 +101,8 @@ export function scoreExtension(
       extension: ext,
       score: 0,
       severity: 'info',
+      assessment: 'low-risk',
+      capabilityLevel: 'low',
       findings: [],
       reasons: [],
     };
@@ -89,7 +125,8 @@ export function scoreExtension(
     });
   }
 
-  const escalation = evaluateEscalation(distinctCodes, raw);
+  const capabilityLevel = computeCapabilityLevel(distinctCodes);
+  const escalation = evaluateEscalation(distinctCodes, raw, sortedFindings);
   let adjusted = escalation.adjusted;
   if (escalation.reason) {
     reasons.push(escalation.reason);
@@ -99,6 +136,28 @@ export function scoreExtension(
   if (knownMalicious) {
     adjusted = Math.max(adjusted, 100);
   }
+
+  // Reserve `high` and `critical` for confirmed malicious or suspicious signals.
+  if (!knownMalicious && escalation.assessment === null && adjusted > CAPABILITY_ONLY_MAX_SCORE) {
+    const delta = CAPABILITY_ONLY_MAX_SCORE - adjusted;
+    adjusted = CAPABILITY_ONLY_MAX_SCORE;
+    reasons.push({
+      code:
+        sortedFindings.find((f) => f.source === 'code')?.code ??
+        sortedFindings[0]?.code ??
+        'NETWORK_REQUEST',
+      text: `Capped at ${CAPABILITY_ONLY_MAX_SCORE} (medium / high-privilege): no qualifying non-test malicious, obfuscation, or suspicious provenance-combo signals triggered escalation.`,
+      contribution: delta,
+    });
+  }
+
+  const assessment: AssessmentLabel =
+    escalation.assessment ??
+    (capabilityLevel === 'high'
+      ? 'high-privilege'
+      : capabilityLevel === 'medium'
+        ? 'moderate-privilege'
+        : 'low-risk');
 
   const score = knownMalicious ? 100 : Math.min(100, Math.max(0, adjusted));
   const severity: Severity = knownMalicious ? 'critical' : severityFromScore(adjusted);
@@ -113,6 +172,8 @@ export function scoreExtension(
     extension: ext,
     score,
     severity,
+    assessment,
+    capabilityLevel,
     findings: sortedFindings,
     reasons,
   };

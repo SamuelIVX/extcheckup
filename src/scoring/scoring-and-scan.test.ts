@@ -113,13 +113,18 @@ describe('Spec 06 — scoreExtension', () => {
 
   it('comboEscalatesAndAddsDeltaReason', () => {
     const ext = makeExt('acme', 'exfil');
-    // READS_SENSITIVE_PATH (30) + NETWORK_REQUEST (8) = 38 -> escalated to 55 (+17).
-    const risk = scoreExtension(ext, [finding('READS_SENSITIVE_PATH'), finding('NETWORK_REQUEST')]);
+    // READS_SENSITIVE_PATH (30) + NETWORK_REQUEST (8) + MISSING_REPOSITORY (4) = 42 -> escalated to 55 (+13).
+    const risk = scoreExtension(ext, [
+      finding('READS_SENSITIVE_PATH'),
+      finding('NETWORK_REQUEST'),
+      finding('MISSING_REPOSITORY'),
+    ]);
     expect(risk.score).toBe(55);
     expect(risk.severity).toBe('high');
+    expect(risk.assessment).toBe('suspicious');
     const sum = risk.reasons.reduce((acc, r) => acc + r.contribution, 0);
     expect(sum).toBe(55);
-    expect(risk.reasons.some((r) => r.contribution === 17 && r.text.includes('Escalated'))).toBe(
+    expect(risk.reasons.some((r) => r.contribution === 13 && r.text.includes('Escalated'))).toBe(
       true,
     );
 
@@ -127,9 +132,10 @@ describe('Spec 06 — scoreExtension', () => {
     const above = scoreExtension(ext, [
       finding('READS_SENSITIVE_PATH'), // 30
       finding('NETWORK_REQUEST'), // 8
-      finding('CHILD_PROCESS'), // 25 => raw 63 >= 55
+      finding('CHILD_PROCESS'), // 25
+      finding('MISSING_REPOSITORY'), // 4 => raw 67 >= 55
     ]);
-    expect(above.score).toBe(63);
+    expect(above.score).toBe(67);
     expect(above.reasons.some((r) => r.contribution === 0 && r.text.includes('Escalated'))).toBe(
       true,
     );
@@ -162,6 +168,8 @@ describe('Spec 06 — scoreExtension', () => {
       extension: ext,
       score: 0,
       severity: 'info',
+      assessment: 'low-risk',
+      capabilityLevel: 'low',
       findings: [],
       reasons: [],
     });

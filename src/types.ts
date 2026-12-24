@@ -69,6 +69,13 @@ export interface ScannedRoot {
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 
+export type CodeContext = 'runtime' | 'dependency' | 'test-or-script';
+
+export type AssessmentLabel =
+  'malicious' | 'suspicious' | 'high-privilege' | 'moderate-privilege' | 'low-risk';
+
+export type CapabilityLevel = 'high' | 'medium' | 'low';
+
 export type FindingCode =
   // manifest (03)
   | 'ACTIVATION_BROAD'
@@ -110,6 +117,7 @@ export interface Finding {
   readonly source: 'manifest' | 'graph' | 'code' | 'threat-intel';
   readonly file?: string; // path relative to installDir
   readonly line?: number;
+  readonly codeContext?: CodeContext;
   readonly evidence?: string; // sanitized, <= 120 chars, secrets masked
   readonly reference?: string; // https URL only
 }
@@ -168,6 +176,8 @@ export interface ExtensionRisk {
   readonly extension: InstalledExtension;
   readonly score: number; // 0..100
   readonly severity: Severity;
+  readonly assessment?: AssessmentLabel;
+  readonly capabilityLevel?: CapabilityLevel;
   readonly findings: readonly Finding[];
   readonly reasons: readonly RiskReason[];
   readonly coverage?: ScanCoverage;

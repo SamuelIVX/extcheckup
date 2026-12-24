@@ -3,7 +3,8 @@
  * and per-extension finding aggregation for Spec 04.
  */
 
-import type { Finding, FindingCode, Severity } from '../types';
+import type { CodeContext, Finding, FindingCode, Severity } from '../types';
+import { classifyCodeContext, higherCodeContext } from './code-context';
 import { isCredentialAssignmentLine, sanitizeEvidence } from './evidence';
 import { sortFindings } from './rules-manifest';
 
@@ -296,21 +297,34 @@ interface AggregatedEntry {
   readonly firstLine: number;
   readonly firstEvidence?: string;
   readonly firstDetailOverride?: string;
+  context: CodeContext;
   count: number;
 }
 
 /**
  * Incremental per-extension aggregator turning raw code matches into one
- * `Finding` per `FindingCode` while preserving the first occurrence's location.
+ * `Finding` per `FindingCode` while preserving the first occurrence's location
+ * and tracking the highest-priority `codeContext` (`runtime` > `dependency` > `test-or-script`).
  * Keeps `add()` $O(1)$ and `snapshot()` $O(\text{unique codes}) \le 12$.
  */
 export class CodeMatchAggregator {
   private readonly byCode = new Map<FindingCode, AggregatedEntry>();
+  private mainEntryRel: string | undefined;
+
+  constructor(mainEntryRel?: string) {
+    this.mainEntryRel = mainEntryRel;
+  }
+
+  setMainEntryRel(mainEntryRel: string | undefined): void {
+    this.mainEntryRel = mainEntryRel;
+  }
 
   add(match: CodeMatch): void {
+    const matchContext = classifyCodeContext(match.file, this.mainEntryRel);
     const existing = this.byCode.get(match.code);
     if (existing) {
       existing.count++;
+      existing.context = higherCodeContext(existing.context, matchContext);
     } else {
       this.byCode.set(match.code, {
         code: match.code,
@@ -318,6 +332,7 @@ export class CodeMatchAggregator {
         firstLine: match.line,
         firstEvidence: match.evidence,
         firstDetailOverride: match.detailOverride,
+        context: matchContext,
         count: 1,
       });
     }
@@ -341,6 +356,7 @@ export class CodeMatchAggregator {
         source: 'code',
         file: entry.firstFile,
         line: entry.firstLine,
+        codeContext: entry.context,
         ...(entry.firstEvidence !== undefined ? { evidence: entry.firstEvidence } : {}),
       });
     }

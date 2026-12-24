@@ -102,9 +102,18 @@ export function renderReportMarkdown(report: ScanReport): string {
       const intelTag = risk.findings.some((f) => f.code === 'THREAT_INTEL_UNKNOWN')
         ? ' [INTEL UNKNOWN]'
         : '';
+      const assessmentTag =
+        risk.assessment && risk.assessment !== 'low-risk'
+          ? ` [${risk.assessment.replaceAll('-', ' ').toUpperCase()}]`
+          : '';
       lines.push(
-        `### ${escapeMarkdown(`${id.publisher}.${id.name}@${id.version}`)} — ${risk.severity} (${risk.score}/100)${covTag}${intelTag}`,
+        `### ${escapeMarkdown(`${id.publisher}.${id.name}@${id.version}`)} — ${risk.severity} (${risk.score}/100)${assessmentTag}${covTag}${intelTag}`,
       );
+      if (risk.assessment === 'high-privilege') {
+        lines.push(
+          '- Assessment: High-privilege tool — no qualifying non-test malicious, obfuscation, or suspicious provenance-combo signals triggered escalation. Elevated capabilities are expected only if you intentionally use this extension.',
+        );
+      }
       if (risk.coverage && risk.coverage.status !== 'complete' && risk.coverage.reason) {
         lines.push(
           `- Coverage: ${escapeMarkdown(risk.coverage.status)} — ${escapeMarkdown(risk.coverage.reason)}`,
@@ -119,8 +128,9 @@ export function renderReportMarkdown(report: ScanReport): string {
       if (risk.reasons.length > 0) {
         lines.push('- Reasons:');
         for (const reason of risk.reasons) {
+          const sign = reason.contribution >= 0 ? '+' : '';
           lines.push(
-            `  - **${escapeMarkdown(reason.code)}** (+${reason.contribution}): ${escapeMarkdown(reason.text)}`,
+            `  - **${escapeMarkdown(reason.code)}** (${sign}${reason.contribution}): ${escapeMarkdown(reason.text)}`,
           );
         }
       }
@@ -130,12 +140,18 @@ export function renderReportMarkdown(report: ScanReport): string {
         for (const finding of risk.findings) {
           const title =
             finding.code === 'THREAT_INTEL_UNKNOWN' ? 'Unknown — feed unavailable' : finding.title;
+          const ctxTag =
+            finding.codeContext === 'dependency'
+              ? ' [dep]'
+              : finding.codeContext === 'test-or-script'
+                ? ' [test/script]'
+                : '';
           const loc =
             finding.file !== undefined
               ? ` (${escapeMarkdown(finding.file)}${finding.line !== undefined ? `:${finding.line}` : ''})`
               : '';
           lines.push(
-            `  - [${finding.severity}] **${escapeMarkdown(finding.code)}**: ${escapeMarkdown(title)}${loc} — ${escapeMarkdown(finding.detail)}`,
+            `  - [${finding.severity}] **${escapeMarkdown(finding.code)}**${ctxTag}: ${escapeMarkdown(title)}${loc} — ${escapeMarkdown(finding.detail)}`,
           );
           if (finding.evidence !== undefined) {
             lines.push(`    - Evidence: ${escapeMarkdown(truncateEvidence(finding.evidence))}`);

@@ -77,10 +77,10 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
     risk.reasons.length === 0
       ? '<p class="muted">No risk score contributions.</p>'
       : `<ul>${risk.reasons
-          .map(
-            (r) =>
-              `<li><strong>${escapeHtml(r.code)}</strong> (+${r.contribution}): ${escapeHtml(r.text)}</li>`,
-          )
+          .map((r) => {
+            const sign = r.contribution >= 0 ? '+' : '';
+            return `<li><strong>${escapeHtml(r.code)}</strong> (${sign}${r.contribution}): ${escapeHtml(r.text)}</li>`;
+          })
           .join('')}</ul>`;
 
   const findingsHtml =
@@ -90,6 +90,12 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
           .map((f) => {
             const title =
               f.code === 'THREAT_INTEL_UNKNOWN' ? 'Unknown — feed unavailable' : f.title;
+            const ctxBadge =
+              f.codeContext === 'dependency'
+                ? ' <span class="badge badge-ctx">dep</span>'
+                : f.codeContext === 'test-or-script'
+                  ? ' <span class="badge badge-ctx">test/script</span>'
+                  : '';
             const loc =
               f.file !== undefined
                 ? ` <span class="muted">(${escapeHtml(f.file)}${f.line !== undefined ? `:${f.line}` : ''})</span>`
@@ -102,10 +108,18 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
               f.reference !== undefined && isValidHttpsUrl(f.reference)
                 ? `<div><button type="button" class="link-btn" data-open-url="${escapeHtml(f.reference)}">${escapeHtml(f.reference)}</button></div>`
                 : '';
-            return `<li><span class="badge sev-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span> <strong>${escapeHtml(f.code)}</strong>: ${escapeHtml(title)}${loc}<div class="muted">${escapeHtml(f.detail)}</div>${evidence}${ref}</li>`;
+            return `<li><span class="badge sev-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>${ctxBadge} <strong>${escapeHtml(f.code)}</strong>: ${escapeHtml(title)}${loc}<div class="muted">${escapeHtml(f.detail)}</div>${evidence}${ref}</li>`;
           })
           .join('')}</ul>`;
 
+  const assessmentBadge =
+    risk.assessment && risk.assessment !== 'low-risk'
+      ? `<span class="badge ${risk.assessment === 'malicious' || risk.assessment === 'suspicious' ? 'sev-critical' : 'badge-priv'}">${escapeHtml(risk.assessment.replaceAll('-', ' '))}</span>`
+      : '';
+  const assessmentNote =
+    risk.assessment === 'high-privilege'
+      ? '<p class="muted">High-privilege tool — no qualifying non-test malicious, obfuscation, or suspicious provenance-combo signals triggered escalation. Elevated capabilities are expected only if you intentionally use this extension.</p>'
+      : '';
   const covBadge =
     risk.coverage && risk.coverage.status !== 'complete'
       ? `<span class="badge sev-medium">${escapeHtml(risk.coverage.status)}</span>`
@@ -123,10 +137,11 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
     <div class="ext-header">
       <div>
         <span class="badge sev-${escapeHtml(risk.severity)}">${escapeHtml(risk.severity)}</span>
-        ${covBadge}${intelBadge}
+        ${assessmentBadge}${covBadge}${intelBadge}
         <span class="score">${risk.score}/100</span>
         <h3 class="ext-title">${escapeHtml(extension.displayName)}</h3>
         <div class="muted">${escapeHtml(fullId)} · ${escapeHtml(extension.fork)}</div>
+        ${assessmentNote}
         ${covReason}
         ${extension.description ? `<p class="desc">${escapeHtml(extension.description)}</p>` : ''}
       </div>
@@ -247,6 +262,8 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
     .sev-critical, .sev-high { color: var(--vscode-errorForeground, #cf222e); }
     .sev-medium { color: var(--vscode-editorWarning-foreground, #9a6700); }
     .sev-low, .sev-info { color: var(--vscode-descriptionForeground, #57606a); }
+    .badge-priv { color: var(--vscode-textLink-foreground, #0969da); }
+    .badge-ctx { color: var(--vscode-descriptionForeground, #57606a); }
     .score { font-weight: 600; margin-right: 0.5rem; }
     .activity-grid { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0 0 0.5rem; }
     .activity-grid dt { font-weight: 600; }

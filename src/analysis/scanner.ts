@@ -307,6 +307,9 @@ export async function scanExtension(
     deadlineMs,
     diagnostics,
   );
+  if (ext.mainEntry !== null) {
+    aggregator.setMainEntryRel(relative(installDirReal, ext.mainEntry).replaceAll('\\', '/'));
+  }
 
   let filesRead = 0;
   let filesSkipped = enumerated.observedSkips;
