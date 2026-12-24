@@ -4,6 +4,19 @@ All notable changes to ExtCheckup are documented in this file. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-12-23
+
+### Changed
+- Lowered default `extCheckup.scan.concurrency` from `4` to `2` to reduce peak CPU usage during scans (PR #21).
+- Replaced per-extension worker creation with a persistent reusable `scanPool` worker pool (`taskId` correlation, graceful shutdown, immediate cancellation, and per-task hard timeout/crash respawn preserving partial snapshots) (PR #21).
+- Extracted incremental `CodeMatchAggregator` (eliminating quadratic partial re-aggregation), hoisted `UTF8_DECODER`, parsed `.cjs` files script-first, split `sourceLines` lazily, replaced `Object.values(node)` in AST traversal with filtered `for...in`, and added an ASCII fast path in `detectInvisibleUnicode` (PR #21).
+- Tuned `INVISIBLE_UNICODE` zero-width detection to require a consecutive run of `>= 3` or `>= 12` total non-emoji zero-width characters (tag characters and variation-selector runs unchanged) to reduce false positives on legitimate bundles (PR #22).
+
+### Fixed
+- Resolved extensionless and directory `main` entries in Node CommonJS resolution order (`.js`, `.json`, `.node`, trailing-separator preservation, bounded nested `package.json` via `readContainedFile`, nested `main` dir `index.*` before outer `index.*`, strict escape and malformed-config rejection) (PR #21).
+- Formatted dependency and cycle paths as `publisher.name@version` with install-dir disambiguation on identity collisions and separate distinct-installation counts for truncation notices (PR #21).
+- Resolved `%key%` `displayName` and `description` placeholders from a bounded, contained `package.nls.json` read (supporting both string and `{ message }` entries) (PR #22).
+
 ## [0.2.0] — 2026-12-23
 
 ### Added
