@@ -953,4 +953,27 @@ describe('Spec 02 — discoverExtensions', () => {
     expect(loadedEsc.extension?.mainEntry).toBeNull();
     expect(loadedEsc.diagnostics.some((d) => d.message.includes('resolves outside'))).toBe(true);
   });
+
+  it('resolvesDisplayNameAndDescriptionFromPackageNlsJson', async () => {
+    const root = makeTempDir();
+    const extDir = writeExt(root, 'pub.nls-1.0.0', {
+      publisher: 'pub',
+      name: 'nls',
+      version: '1.0.0',
+      displayName: '%ext.displayName%',
+      description: '%ext.description%',
+    });
+    writeFileSync(
+      join(extDir, 'package.nls.json'),
+      JSON.stringify({
+        'ext.displayName': 'Localized Name',
+        'ext.description': { message: 'Localized Description', comment: ['desc'] },
+      }),
+      'utf8',
+    );
+
+    const loaded = await loadExtension(extDir, realpathSync(root), 'custom');
+    expect(loaded.extension?.displayName).toBe('Localized Name');
+    expect(loaded.extension?.description).toBe('Localized Description');
+  });
 });

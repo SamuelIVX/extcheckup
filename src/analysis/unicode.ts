@@ -2,7 +2,8 @@
  * Invisible Unicode detection per Spec 04 R13.
  *
  * Flags tag characters (`U+E0000–U+E007F`), runs of >= 4 variation selectors
- * (`U+FE00–U+FE0F`, `U+E0100–U+E01EF`), and >= 3 zero-width characters
+ * (`U+FE00–U+FE0F`, `U+E0100–U+E01EF`), and either consecutive runs of >= 3
+ * zero-width characters or >= 12 total non-emoji zero-width characters
  * (`U+200B`, `U+200C`, `U+2060`, `U+FEFF`, or `U+200D` outside emoji ZWJ
  * sequences). Reports codepoint ranges and counts only — never raw characters.
  */
@@ -65,12 +66,17 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
 
   let zwCount = 0;
   let firstZwLine = 0;
+  let currentZwRun = 0;
+  let maxZwRun = 0;
+  let zwRunStartLine = 0;
+  let firstFlaggedZwRunLine = 0;
 
   for (let i = 0; i < text.length; ) {
     // Fast path for ASCII: no ASCII codepoint is a tag char, VS, zero-width, or emoji.
     const ch = text.charCodeAt(i);
     if (ch < 0x80) {
       currentVsRun = 0;
+      currentZwRun = 0;
       if (ch === 0x0d) {
         line++;
         i += text.charCodeAt(i + 1) === 0x0a ? 2 : 1;
@@ -110,12 +116,19 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
       currentVsRun = 0;
     }
 
-    if (isZeroWidthAlways(cp)) {
+    if (isZeroWidthAlways(cp) || (cp === 0x200d && !isEmojiZwjStreaming(prev2, prev1, nextCp))) {
       if (zwCount === 0) firstZwLine = curLine;
       zwCount++;
-    } else if (cp === 0x200d && !isEmojiZwjStreaming(prev2, prev1, nextCp)) {
-      if (zwCount === 0) firstZwLine = curLine;
-      zwCount++;
+      if (currentZwRun === 0) zwRunStartLine = curLine;
+      currentZwRun++;
+      if (currentZwRun >= 3 && firstFlaggedZwRunLine === 0) {
+        firstFlaggedZwRunLine = zwRunStartLine;
+      }
+      if (currentZwRun > maxZwRun) {
+        maxZwRun = currentZwRun;
+      }
+    } else {
+      currentZwRun = 0;
     }
 
     if (cp === 0x0d || cp === 0x0a || cp === 0x2028 || cp === 0x2029) {
@@ -138,7 +151,12 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
     parts.push(`variation selector run U+FE00-U+FE0F/U+E0100-U+E01EF (max run ${maxVsRun})`);
     firstLine = Math.min(firstLine, firstFlaggedVsLine);
   }
-  if (zwCount >= 3) {
+  if (maxZwRun >= 3) {
+    parts.push(
+      `zero-width character run U+200B/200C/200D/2060/FEFF (max run ${maxZwRun}, total ${zwCount})`,
+    );
+    firstLine = Math.min(firstLine, firstFlaggedZwRunLine);
+  } else if (zwCount >= 12) {
     parts.push(`zero-width characters U+200B/200C/200D/2060/FEFF (${zwCount})`);
     firstLine = Math.min(firstLine, firstZwLine);
   }

@@ -210,6 +210,30 @@ export interface LoadExtensionResult {
   readonly diagnostics: readonly ScanDiagnostic[];
 }
 
+function resolveNlsValue(value: string, nls: Readonly<Record<string, unknown>> | null): string {
+  if (!nls || value.length < 3 || !value.startsWith('%') || !value.endsWith('%')) {
+    return value;
+  }
+  const key = value.slice(1, -1);
+  if (!Object.hasOwn(nls, key)) {
+    return value;
+  }
+  const entry = nls[key];
+  if (typeof entry === 'string' && entry.length > 0) {
+    return entry;
+  }
+  if (
+    entry !== null &&
+    typeof entry === 'object' &&
+    !Array.isArray(entry) &&
+    typeof (entry as Record<string, unknown>).message === 'string' &&
+    ((entry as Record<string, unknown>).message as string).length > 0
+  ) {
+    return (entry as Record<string, unknown>).message as string;
+  }
+  return value;
+}
+
 function isEnoent(err: unknown): boolean {
   return (
     typeof err === 'object' &&
@@ -463,6 +487,30 @@ export async function loadExtension(
     }
   }
 
+  let nls: Record<string, unknown> | null = null;
+  const rawDisplayName = manifest.displayName ?? manifest.name;
+  const rawDescription = manifest.description ?? '';
+  const needsNls =
+    (rawDisplayName.startsWith('%') && rawDisplayName.endsWith('%')) ||
+    (rawDescription.startsWith('%') && rawDescription.endsWith('%'));
+  if (needsNls) {
+    const nlsRead = await readContainedFile(
+      join(installDirReal, 'package.nls.json'),
+      installDirReal,
+      MAX_MANIFEST_BYTES,
+    );
+    if (nlsRead.ok) {
+      try {
+        const parsed = JSON.parse(nlsRead.content) as unknown;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          nls = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Leave placeholders unresolved if package.nls.json is malformed.
+      }
+    }
+  }
+
   const id: ExtensionId = {
     publisher: manifest.publisher.toLowerCase(),
     name: manifest.name.toLowerCase(),
@@ -472,8 +520,8 @@ export async function loadExtension(
 
   const extension: InstalledExtension = {
     id,
-    displayName: manifest.displayName ?? manifest.name,
-    description: manifest.description ?? '',
+    displayName: resolveNlsValue(rawDisplayName, nls),
+    description: resolveNlsValue(rawDescription, nls),
     installDir: installDirReal,
     installationKey,
     manifestPath: manifestReal,
