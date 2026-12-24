@@ -242,9 +242,7 @@ describe('Spec 03 — buildDependencyGraph & analyzeGraph', () => {
     const cFindings = findingsByExtension.get(c.installationKey) ?? [];
     expect(bFindings.map((f) => f.code)).toEqual(['TRANSITIVE_DEPENDENCY']);
     expect(cFindings.map((f) => f.code)).toEqual(['TRANSITIVE_DEPENDENCY']);
-    expect(cFindings[0]?.detail).toContain(
-      `${a.installationKey} → ${b.installationKey} → ${c.installationKey}`,
-    );
+    expect(cFindings[0]?.detail).toContain('pub.a@1.0.0 → pub.b@1.0.0 → pub.c@1.0.0');
   });
 
   it('moreThanTenDirectSourcesCappedAndDisclosed', () => {
@@ -331,7 +329,7 @@ describe('Spec 03 — buildDependencyGraph & analyzeGraph', () => {
     const { findingsByExtension, diagnostics } = analyzeGraph(graph);
     const finding = findingsByExtension.get(target.installationKey)?.[0];
     expect(finding?.code).toBe('TRANSITIVE_DEPENDENCY');
-    expect(finding?.detail).toContain(directSource.installationKey);
+    expect(finding?.detail).toContain('pub.z-direct@1.0.0 → pub.z-target@1.0.0');
     expect(finding?.detail).toContain('enumeration stopped at the cap, at least');
     expect(diagnostics.some((d) => d.level === 'info')).toBe(true);
   });

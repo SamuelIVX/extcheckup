@@ -511,4 +511,32 @@ describe('Spec 04 — fallback, caps, containment, safety', () => {
     const run2 = await scanExtension(ext, DEFAULT_SCAN_OPTIONS);
     expect(run1).toEqual(run2);
   });
+
+  it('variationSelectorRunSplitByAsciiNotMerged', () => {
+    const split = 'a\uFE00\uFE01\uFE02x\uFE00\uFE01\uFE02';
+    expect(detectInvisibleUnicode(split)).toBeNull();
+  });
+
+  it('cjsFileParsedWithoutWarning', async () => {
+    const ext = makeFixtureExt({
+      'main.cjs': 'const cp = require("child_process"); module.exports = () => cp.exec("ls");',
+    });
+    const res = await scanExtension(ext, DEFAULT_SCAN_OPTIONS);
+    expect(res.findings.some((f) => f.code === 'CHILD_PROCESS')).toBe(true);
+    expect(res.diagnostics.some((d) => d.message.includes('acorn failed'))).toBe(false);
+  });
+
+  it('objectPropertyAndClassMethodValueNodesTraversed', async () => {
+    const ext = makeFixtureExt({
+      'obj.js':
+        'const handlers = { run: () => require("child_process").exec("ls") }; handlers.run();',
+      'cls.js':
+        'class Runner { exec = () => eval("1"); go() { new Function("return 1")(); } } new Runner();',
+    });
+    const res = await scanExtension(ext, DEFAULT_SCAN_OPTIONS);
+    const codes = res.findings.map((f) => f.code);
+    expect(codes).toContain('CHILD_PROCESS');
+    expect(codes).toContain('EVAL');
+    expect(codes).toContain('NEW_FUNCTION');
+  });
 });

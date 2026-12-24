@@ -67,6 +67,24 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
   let firstZwLine = 0;
 
   for (let i = 0; i < text.length; ) {
+    // Fast path for ASCII: no ASCII codepoint is a tag char, VS, zero-width, or emoji.
+    const ch = text.charCodeAt(i);
+    if (ch < 0x80) {
+      currentVsRun = 0;
+      if (ch === 0x0d) {
+        line++;
+        i += text.charCodeAt(i + 1) === 0x0a ? 2 : 1;
+      } else if (ch === 0x0a) {
+        line++;
+        i++;
+      } else {
+        i++;
+      }
+      prev2 = prev1;
+      prev1 = ch;
+      continue;
+    }
+
     const cp = text.codePointAt(i);
     if (cp === undefined) break;
     const step = cp > 0xffff ? 2 : 1;

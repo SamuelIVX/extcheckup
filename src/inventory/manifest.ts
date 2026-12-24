@@ -299,7 +299,9 @@ export async function loadExtension(
 
   let mainEntry: string | null = null;
   if (manifest.main && manifest.main.trim().length > 0) {
-    const mainCandidate = resolve(installDirReal, manifest.main);
+    const mainSpec = manifest.main.trim();
+    const mainDirOnly = /[\\/]$/.test(mainSpec);
+    const mainCandidate = resolve(installDirReal, mainSpec);
     if (!isInside(installDirReal, mainCandidate)) {
       diagnostics.push({
         level: 'warn',
@@ -307,42 +309,156 @@ export async function loadExtension(
         path: manifestReal,
       });
     } else {
-      try {
-        const mainReal = await realpath(mainCandidate);
-        if (!isInside(installDirReal, mainReal)) {
-          diagnostics.push({
-            level: 'warn',
-            message: `Ignoring main entry "${manifest.main}" because it resolves outside the install directory.`,
-            path: manifestReal,
-          });
-        } else {
-          const mainStat = await stat(mainReal);
-          if (!mainStat.isFile()) {
-            diagnostics.push({
-              level: 'warn',
-              message: `Ignoring main entry "${manifest.main}" because it is not a regular file.`,
-              path: mainReal,
-            });
-          } else {
-            mainEntry = mainReal;
+      const IMPLICIT_EXTS = ['.js', '.json', '.node'] as const;
+      const fileCandidates = mainDirOnly
+        ? [mainCandidate]
+        : [mainCandidate, ...IMPLICIT_EXTS.map((ext) => `${mainCandidate}${ext}`)];
+      let sawDirectory: string | null = null;
+      let sawEscaping = false;
+      let sawUnreadable: string | null = null;
+      let sawInvalidNestedPkg = false;
+      let resolvedMain: string | null = null;
+
+      // 1. Node resolves file candidates before directory candidates (unless trailing separator).
+      for (const candidate of fileCandidates) {
+        if (!isInside(installDirReal, candidate)) {
+          sawEscaping = true;
+          break;
+        }
+        try {
+          const candidateReal = await realpath(candidate);
+          if (!isInside(installDirReal, candidateReal)) {
+            sawEscaping = true;
+            break;
+          }
+          const candidateStat = await stat(candidateReal);
+          if (candidateStat.isFile() && !mainDirOnly) {
+            resolvedMain = candidateReal;
+            break;
+          }
+          if (candidateStat.isDirectory() && candidate === mainCandidate) {
+            sawDirectory = candidateReal;
+            if (mainDirOnly) break;
+          }
+        } catch (err) {
+          if (!isEnoent(err) && sawUnreadable === null) {
+            sawUnreadable = err instanceof Error ? err.message : String(err);
           }
         }
-      } catch (err) {
-        if (!isEnoent(err)) {
-          const message = err instanceof Error ? err.message : String(err);
-          diagnostics.push({
-            level: 'warn',
-            message: `Ignoring unreadable main entry "${manifest.main}": ${message}`,
-            path: manifestReal,
-          });
+      }
+
+      // 2. Inspect directory only if no file candidate matched and nothing escaped.
+      if (resolvedMain === null && !sawEscaping && sawDirectory !== null) {
+        const dirCandidates: string[] = [];
+        const dirPkgPath = join(sawDirectory, 'package.json');
+        if (isInside(installDirReal, dirPkgPath)) {
+          const pkgRead = await readContainedFile(dirPkgPath, installDirReal, MAX_MANIFEST_BYTES);
+          if (pkgRead.ok) {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(pkgRead.content) as unknown;
+            } catch (parseErr) {
+              sawInvalidNestedPkg = true;
+              sawUnreadable = parseErr instanceof Error ? parseErr.message : String(parseErr);
+            }
+            if (
+              !sawInvalidNestedPkg &&
+              parsed !== null &&
+              typeof parsed === 'object' &&
+              !Array.isArray(parsed) &&
+              typeof (parsed as Record<string, unknown>).main === 'string'
+            ) {
+              const dirMain = ((parsed as Record<string, unknown>).main as string).trim();
+              if (dirMain.length > 0) {
+                const dirMainDirOnly = /[\\/]$/.test(dirMain);
+                const dirMainBase = resolve(sawDirectory, dirMain);
+                if (!isInside(installDirReal, dirMainBase)) {
+                  sawEscaping = true;
+                } else {
+                  if (!dirMainDirOnly) {
+                    dirCandidates.push(
+                      dirMainBase,
+                      ...IMPLICIT_EXTS.map((ext) => `${dirMainBase}${ext}`),
+                    );
+                  }
+                  for (const ext of IMPLICIT_EXTS) {
+                    dirCandidates.push(join(dirMainBase, `index${ext}`));
+                  }
+                }
+              }
+            }
+          } else if (pkgRead.reason === 'outside') {
+            sawEscaping = true;
+          } else if (pkgRead.reason !== 'missing') {
+            sawInvalidNestedPkg = true;
+            sawUnreadable = pkgRead.message;
+          }
         } else {
-          diagnostics.push({
-            level: 'warn',
-            message: `Ignoring missing main entry "${manifest.main}".`,
-            path: manifestReal,
-          });
+          sawEscaping = true;
         }
-        mainEntry = null;
+
+        if (!sawEscaping && !sawInvalidNestedPkg) {
+          for (const ext of IMPLICIT_EXTS) {
+            dirCandidates.push(join(sawDirectory, `index${ext}`));
+          }
+
+          for (const dirCandidate of dirCandidates) {
+            if (!isInside(installDirReal, dirCandidate)) {
+              sawEscaping = true;
+              break;
+            }
+            try {
+              const dirReal = await realpath(dirCandidate);
+              if (!isInside(installDirReal, dirReal)) {
+                sawEscaping = true;
+                break;
+              }
+              const dirStat = await stat(dirReal);
+              if (dirStat.isFile()) {
+                resolvedMain = dirReal;
+                break;
+              }
+            } catch (dirErr) {
+              if (!isEnoent(dirErr) && sawUnreadable === null) {
+                sawUnreadable = dirErr instanceof Error ? dirErr.message : String(dirErr);
+              }
+            }
+          }
+        }
+      }
+
+      if (resolvedMain !== null) {
+        mainEntry = resolvedMain;
+      } else if (sawEscaping) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring main entry "${manifest.main}" because it resolves outside the install directory.`,
+          path: manifestReal,
+        });
+      } else if (sawInvalidNestedPkg && sawUnreadable !== null) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring invalid nested package.json for main entry "${manifest.main}": ${sawUnreadable}`,
+          path: manifestReal,
+        });
+      } else if (sawDirectory !== null) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring main entry "${manifest.main}" because it is not a regular file.`,
+          path: sawDirectory,
+        });
+      } else if (sawUnreadable !== null) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring unreadable main entry "${manifest.main}": ${sawUnreadable}`,
+          path: manifestReal,
+        });
+      } else {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring missing main entry "${manifest.main}".`,
+          path: manifestReal,
+        });
       }
     }
   }

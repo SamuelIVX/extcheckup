@@ -300,17 +300,19 @@ interface AggregatedEntry {
 }
 
 /**
- * Aggregate raw per-occurrence code matches into one `Finding` per
- * `FindingCode` per extension, preserving the first occurrence's location.
+ * Incremental per-extension aggregator turning raw code matches into one
+ * `Finding` per `FindingCode` while preserving the first occurrence's location.
+ * Keeps `add()` $O(1)$ and `snapshot()` $O(\text{unique codes}) \le 12$.
  */
-export function aggregateCodeMatches(matches: readonly CodeMatch[]): Finding[] {
-  const byCode = new Map<FindingCode, AggregatedEntry>();
-  for (const match of matches) {
-    const existing = byCode.get(match.code);
+export class CodeMatchAggregator {
+  private readonly byCode = new Map<FindingCode, AggregatedEntry>();
+
+  add(match: CodeMatch): void {
+    const existing = this.byCode.get(match.code);
     if (existing) {
       existing.count++;
     } else {
-      byCode.set(match.code, {
+      this.byCode.set(match.code, {
         code: match.code,
         firstFile: match.file,
         firstLine: match.line,
@@ -321,26 +323,39 @@ export function aggregateCodeMatches(matches: readonly CodeMatch[]): Finding[] {
     }
   }
 
-  const findings: Finding[] = [];
-  for (const entry of byCode.values()) {
-    const meta = CODE_RULE_META[entry.code];
-    if (!meta) continue;
-    const countSuffix = entry.count === 1 ? '' : ` (matched ${entry.count} files/occurrences)`;
-    const detail =
-      entry.firstDetailOverride !== undefined
-        ? `${entry.firstDetailOverride}${countSuffix}`
-        : `Matched ${entry.code} ${entry.count} time${entry.count === 1 ? '' : 's'} (first seen at ${entry.firstFile}:${entry.firstLine}).`;
-    findings.push({
-      code: entry.code,
-      severity: meta.severity,
-      title: meta.title,
-      detail,
-      source: 'code',
-      file: entry.firstFile,
-      line: entry.firstLine,
-      ...(entry.firstEvidence !== undefined ? { evidence: entry.firstEvidence } : {}),
-    });
+  snapshot(): Finding[] {
+    const findings: Finding[] = [];
+    for (const entry of this.byCode.values()) {
+      const meta = CODE_RULE_META[entry.code];
+      if (!meta) continue;
+      const countSuffix = entry.count === 1 ? '' : ` (matched ${entry.count} files/occurrences)`;
+      const detail =
+        entry.firstDetailOverride !== undefined
+          ? `${entry.firstDetailOverride}${countSuffix}`
+          : `Matched ${entry.code} ${entry.count} time${entry.count === 1 ? '' : 's'} (first seen at ${entry.firstFile}:${entry.firstLine}).`;
+      findings.push({
+        code: entry.code,
+        severity: meta.severity,
+        title: meta.title,
+        detail,
+        source: 'code',
+        file: entry.firstFile,
+        line: entry.firstLine,
+        ...(entry.firstEvidence !== undefined ? { evidence: entry.firstEvidence } : {}),
+      });
+    }
+    return sortFindings(findings);
   }
+}
 
-  return sortFindings(findings);
+/**
+ * Aggregate raw per-occurrence code matches into one `Finding` per
+ * `FindingCode` per extension, preserving the first occurrence's location.
+ */
+export function aggregateCodeMatches(matches: readonly CodeMatch[]): Finding[] {
+  const aggregator = new CodeMatchAggregator();
+  for (const match of matches) {
+    aggregator.add(match);
+  }
+  return aggregator.snapshot();
 }

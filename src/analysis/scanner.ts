@@ -13,7 +13,7 @@ import * as acorn from 'acorn';
 import { isInside } from '../inventory/manifest';
 import type { Finding, InstalledExtension, ScanDiagnostic } from '../types';
 import { DeadlineExceeded, walkAst } from './ast-walk';
-import { aggregateCodeMatches, type CodeMatch, runTextFallbackRules } from './rules-code';
+import { type CodeMatch, CodeMatchAggregator, runTextFallbackRules } from './rules-code';
 import { detectInvisibleUnicode } from './unicode';
 
 const UNSUPPORTED_EXECUTABLE_EXTS: ReadonlySet<string> = new Set([
@@ -59,6 +59,7 @@ export interface ScanResult {
 }
 
 const JS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
 
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1;
@@ -70,11 +71,14 @@ function isJsFile(filePath: string): boolean {
   return JS_EXTENSIONS.has(extname(filePath).toLowerCase());
 }
 
-function tryParseAcorn(source: string): unknown {
+function tryParseAcorn(source: string, filePath: string): unknown {
+  const isCjs = extname(filePath).toLowerCase() === '.cjs';
+  const primary = isCjs ? 'script' : 'module';
+  const fallback = isCjs ? 'module' : 'script';
   try {
     return acorn.parse(source, {
       ecmaVersion: 'latest',
-      sourceType: 'module',
+      sourceType: primary,
       locations: true,
       allowHashBang: true,
       allowReturnOutsideFunction: true,
@@ -82,7 +86,7 @@ function tryParseAcorn(source: string): unknown {
   } catch {
     return acorn.parse(source, {
       ecmaVersion: 'latest',
-      sourceType: 'script',
+      sourceType: fallback,
       locations: true,
       allowHashBang: true,
       allowReturnOutsideFunction: true,
@@ -264,7 +268,12 @@ export async function scanExtension(
   options: ScanOptions,
 ): Promise<ScanResult> {
   const diagnostics: ScanDiagnostic[] = [];
-  const matches: CodeMatch[] = [];
+  const aggregator = new CodeMatchAggregator();
+  let matchCount = 0;
+  const recordMatch = (match: CodeMatch): void => {
+    aggregator.add(match);
+    matchCount++;
+  };
   const deadlineMs = performance.now() + options.timeoutMs;
 
   let installDirReal: string;
@@ -316,7 +325,7 @@ export async function scanExtension(
     if (!options.onPartial) return;
     const now = performance.now();
     const processed = filesRead + filesSkipped;
-    const findingsChanged = matches.length !== lastPartialMatches;
+    const findingsChanged = matchCount !== lastPartialMatches;
     if (
       !force &&
       !timedOut &&
@@ -329,9 +338,9 @@ export async function scanExtension(
     }
     lastPartialMs = now;
     lastPartialProcessed = processed;
-    lastPartialMatches = matches.length;
+    lastPartialMatches = matchCount;
     options.onPartial({
-      findings: aggregateCodeMatches(matches),
+      findings: aggregator.snapshot(),
       diagnostics: [...diagnostics],
       stats: {
         filesRead,
@@ -474,7 +483,7 @@ export async function scanExtension(
       await handle.close();
     }
 
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(rawBuffer);
+    const text = UTF8_DECODER.decode(rawBuffer);
     filesRead++;
     bytesRead += rawBuffer.length;
 
@@ -485,7 +494,7 @@ export async function scanExtension(
 
     const unicodeHit = detectInvisibleUnicode(text);
     if (unicodeHit) {
-      matches.push({
+      recordMatch({
         code: 'INVISIBLE_UNICODE',
         file: relPath,
         line: unicodeHit.line,
@@ -493,9 +502,7 @@ export async function scanExtension(
       });
     }
 
-    const record = (match: CodeMatch): void => {
-      matches.push(match);
-    };
+    const record = recordMatch;
 
     if (!isJsFile(relPath)) {
       const hitFallbackDeadline = runTextFallbackRules(text, relPath, record, deadlineMs);
@@ -529,7 +536,7 @@ export async function scanExtension(
     let ast: unknown;
     let parsedOk = false;
     try {
-      ast = tryParseAcorn(text);
+      ast = tryParseAcorn(text, relPath);
       parsedOk = true;
     } catch {
       diagnostics.push({
@@ -552,9 +559,15 @@ export async function scanExtension(
     }
 
     if (parsedOk) {
-      const sourceLines = text.split(/\r\n|\r|\n|\u2028|\u2029/);
+      let cachedLines: string[] | null = null;
+      const getLineText = (lineNo: number): string => {
+        if (cachedLines === null) {
+          cachedLines = text.split(/\r\n|\r|\n|\u2028|\u2029/);
+        }
+        return cachedLines[lineNo - 1] ?? '';
+      };
       try {
-        walkAst(ast, relPath, deadlineMs, record, sourceLines);
+        walkAst(ast, relPath, deadlineMs, record, undefined, getLineText);
       } catch (err) {
         if (err instanceof DeadlineExceeded) {
           timedOut = true;
@@ -586,7 +599,7 @@ export async function scanExtension(
   }
 
   return {
-    findings: aggregateCodeMatches(matches),
+    findings: aggregator.snapshot(),
     diagnostics,
     stats: {
       filesRead,

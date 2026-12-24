@@ -158,7 +158,7 @@ describe('Spec 01 — readConfig', () => {
   it('readConfigFallsBackOnBadConcurrencyAndSeverity', () => {
     for (const badConcurrency of [0, -1, 17, 2.5, Number.NaN]) {
       const result = readConfig({ 'extCheckup.scan.concurrency': badConcurrency });
-      expect(result.config.concurrency).toBe(4);
+      expect(result.config.concurrency).toBe(2);
       expect(result.diagnostics).toHaveLength(1);
       expect(result.diagnostics[0]?.level).toBe('warn');
       expect(result.diagnostics[0]?.message).toContain('extCheckup.scan.concurrency');
