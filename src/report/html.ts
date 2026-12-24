@@ -113,7 +113,7 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
           .join('')}</ul>`;
 
   const assessmentBadge =
-    risk.assessment && risk.assessment !== 'low-risk'
+    typeof risk.assessment === 'string' && risk.assessment !== 'low-risk'
       ? `<span class="badge ${risk.assessment === 'malicious' || risk.assessment === 'suspicious' ? 'sev-critical' : 'badge-priv'}">${escapeHtml(risk.assessment.replaceAll('-', ' '))}</span>`
       : '';
   const assessmentNote =

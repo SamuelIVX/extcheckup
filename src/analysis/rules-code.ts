@@ -304,7 +304,7 @@ interface AggregatedEntry {
 /**
  * Incremental per-extension aggregator turning raw code matches into one
  * `Finding` per `FindingCode` while preserving the first occurrence's location
- * and tracking the highest-priority `codeContext` (`runtime` > `dependency` > `test-or-script`).
+ * and its informational `codeContext` (never used for escalation).
  * Keeps `add()` $O(1)$ and `snapshot()` $O(\text{unique codes}) \le 12$.
  */
 export class CodeMatchAggregator {

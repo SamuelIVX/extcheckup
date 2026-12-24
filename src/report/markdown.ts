@@ -103,7 +103,7 @@ export function renderReportMarkdown(report: ScanReport): string {
         ? ' [INTEL UNKNOWN]'
         : '';
       const assessmentTag =
-        risk.assessment && risk.assessment !== 'low-risk'
+        typeof risk.assessment === 'string' && risk.assessment !== 'low-risk'
           ? ` [${risk.assessment.replaceAll('-', ' ').toUpperCase()}]`
           : '';
       lines.push(
