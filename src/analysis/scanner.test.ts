@@ -82,7 +82,12 @@ describe('Spec 04 — unicode & evidence helpers', () => {
   });
 
   it('zeroWidthRunFlagged', () => {
-    expect(detectInvisibleUnicode('const s = "a\u200Bb\u200Cc\u2060";')).not.toBeNull();
+    // Consecutive run of 3+ zero-width chars is flagged.
+    expect(detectInvisibleUnicode('const s = "\u200B\u200C\u2060";')).not.toBeNull();
+    // 12+ scattered non-emoji zero-width chars are still flagged.
+    expect(detectInvisibleUnicode(`const s = "${'a\u200B'.repeat(12)}";`)).not.toBeNull();
+    // Small scattered counts (common in regexes/tables inside legitimate bundles) are not flagged.
+    expect(detectInvisibleUnicode('const s = "a\u200Bb\u200Cc\u2060";')).toBeNull();
     expect(detectInvisibleUnicode('const s = "a\u200Bb\u200C";')).toBeNull();
   });
 
