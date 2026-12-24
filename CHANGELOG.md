@@ -4,6 +4,18 @@ All notable changes to ExtCheckup are documented in this file. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-24
+
+### Added
+- Two-axis trust & scoring model adding optional `assessment` (`malicious | suspicious | high-privilege | moderate-privilege | low-risk`) and `capabilityLevel` (`high | medium | low`) fields on `ExtensionRisk`, keeping `schemaVersion: 1` (PR #24).
+- Informational `codeContext` tags (`runtime | dependency | test-or-script`) on code findings (`[dep]` / `[test/script]` in reports) with `mainEntry` and install scripts tagged as `runtime`; never suppresses escalation (PR #24).
+- Two-sided calibration suite (`src/scoring/calibration.test.ts`) verifying both legitimate high-privilege tools and malicious/obfuscated/evasion cases (PR #24).
+
+### Changed
+- Reserved `high` and `critical` strictly for `KNOWN_MALICIOUS`, obfuscation (`INVISIBLE_UNICODE`), staged loaders (`CRYPTO_DECRYPT + EVAL`), or exfil/exec combos paired with provenance red flags; capability-only extensions cap transparently at `54` (`medium` / neutral `HIGH PRIVILEGE` badge) with an explicit `RiskReason` matching the computed assessment (PR #24).
+- Made scattered zero-width `INVISIBLE_UNICODE` detection UTF-8 byte-density-aware (`>= 12` and `>= 5` per 100 KB; consecutive runs `>= 3` still always flagged) and exempted only exact Unicode TR51 RGI subdivision flag sequences (`gbeng`, `gbsct`, `gbwls`) (PR #24).
+- Updated HTML and Markdown reports with `MALICIOUS`, `SUSPICIOUS`, neutral `HIGH PRIVILEGE` / `MODERATE PRIVILEGE` badges, one-line plain-English context note, and guarded `typeof risk.assessment === 'string'` checks (PR #24).
+
 ## [0.2.1] — 2026-12-23
 
 ### Changed
