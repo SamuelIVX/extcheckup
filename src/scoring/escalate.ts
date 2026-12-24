@@ -3,8 +3,9 @@
  *
  * Reserves `critical` (floor 80–100) and `high` (floor 55+) for confirmed
  * malicious verdicts, strong obfuscation/loader indicators, or high-risk
- * capability combinations paired with provenance red flags. Capability-only
- * matches inside `test-or-script` files do not trigger escalation.
+ * capability combinations paired with provenance red flags. Path-based
+ * `codeContext` tags are informational only and never suppress escalation
+ * (preventing CWE-807 evasion via attacker-controlled folder/file names).
  */
 
 import type { AssessmentLabel, Finding, FindingCode, RiskReason } from '../types';
@@ -19,7 +20,6 @@ const PROVENANCE_RED_FLAGS: readonly FindingCode[] = [
 interface EscalationRule {
   readonly members: readonly FindingCode[];
   readonly requiresProvenanceRedFlag?: boolean;
-  readonly requiresNonTestCode?: boolean;
   readonly floor: number;
   readonly reasonCode: FindingCode;
   readonly assessment: Extract<AssessmentLabel, 'malicious' | 'suspicious'>;
@@ -36,7 +36,6 @@ const ESCALATION_RULES: readonly EscalationRule[] = [
   },
   {
     members: ['CRYPTO_DECRYPT', 'EVAL', 'NETWORK_REQUEST'],
-    requiresNonTestCode: true,
     floor: 80,
     reasonCode: 'CRYPTO_DECRYPT',
     assessment: 'suspicious',
@@ -44,7 +43,6 @@ const ESCALATION_RULES: readonly EscalationRule[] = [
   },
   {
     members: ['INVISIBLE_UNICODE'],
-    requiresNonTestCode: true,
     floor: 55,
     reasonCode: 'INVISIBLE_UNICODE',
     assessment: 'suspicious',
@@ -52,7 +50,6 @@ const ESCALATION_RULES: readonly EscalationRule[] = [
   },
   {
     members: ['CRYPTO_DECRYPT', 'EVAL'],
-    requiresNonTestCode: true,
     floor: 55,
     reasonCode: 'CRYPTO_DECRYPT',
     assessment: 'suspicious',
@@ -61,7 +58,6 @@ const ESCALATION_RULES: readonly EscalationRule[] = [
   {
     members: ['READS_SENSITIVE_PATH', 'NETWORK_REQUEST'],
     requiresProvenanceRedFlag: true,
-    requiresNonTestCode: true,
     floor: 55,
     reasonCode: 'READS_SENSITIVE_PATH',
     assessment: 'suspicious',
@@ -70,7 +66,6 @@ const ESCALATION_RULES: readonly EscalationRule[] = [
   {
     members: ['CHILD_PROCESS', 'NETWORK_REQUEST'],
     requiresProvenanceRedFlag: true,
-    requiresNonTestCode: true,
     floor: 55,
     reasonCode: 'CHILD_PROCESS',
     assessment: 'suspicious',
@@ -90,26 +85,13 @@ export interface EscalationResult {
 export function evaluateEscalation(
   codes: ReadonlySet<FindingCode>,
   rawScore: number,
-  findings?: readonly Finding[],
+  _findings?: readonly Finding[],
 ): EscalationResult {
-  const activeCodes = new Set<FindingCode>();
-  if (findings) {
-    for (const f of findings) {
-      if (f.source === 'code' && f.codeContext === 'test-or-script') {
-        continue;
-      }
-      activeCodes.add(f.code);
-    }
-  } else {
-    for (const c of codes) activeCodes.add(c);
-  }
-
   const hasProvenanceRedFlag = PROVENANCE_RED_FLAGS.some((flag) => codes.has(flag));
 
   let best: EscalationRule | null = null;
   for (const rule of ESCALATION_RULES) {
-    const sourceSet = rule.requiresNonTestCode ? activeCodes : codes;
-    if (!rule.members.every((member) => sourceSet.has(member))) {
+    if (!rule.members.every((member) => codes.has(member))) {
       continue;
     }
     if (rule.requiresProvenanceRedFlag && !hasProvenanceRedFlag) {

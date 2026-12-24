@@ -137,6 +137,14 @@ export function scoreExtension(
     adjusted = Math.max(adjusted, 100);
   }
 
+  const assessment: AssessmentLabel =
+    escalation.assessment ??
+    (capabilityLevel === 'high'
+      ? 'high-privilege'
+      : capabilityLevel === 'medium'
+        ? 'moderate-privilege'
+        : 'low-risk');
+
   // Reserve `high` and `critical` for confirmed malicious or suspicious signals.
   if (!knownMalicious && escalation.assessment === null && adjusted > CAPABILITY_ONLY_MAX_SCORE) {
     const delta = CAPABILITY_ONLY_MAX_SCORE - adjusted;
@@ -146,18 +154,10 @@ export function scoreExtension(
         sortedFindings.find((f) => f.source === 'code')?.code ??
         sortedFindings[0]?.code ??
         'NETWORK_REQUEST',
-      text: `Capped at ${CAPABILITY_ONLY_MAX_SCORE} (medium / high-privilege): no qualifying non-test malicious, obfuscation, or suspicious provenance-combo signals triggered escalation.`,
+      text: `Capped at ${CAPABILITY_ONLY_MAX_SCORE} (medium / ${assessment}): no known-bad, obfuscation, or suspicious provenance-combo signals detected.`,
       contribution: delta,
     });
   }
-
-  const assessment: AssessmentLabel =
-    escalation.assessment ??
-    (capabilityLevel === 'high'
-      ? 'high-privilege'
-      : capabilityLevel === 'medium'
-        ? 'moderate-privilege'
-        : 'low-risk');
 
   const score = knownMalicious ? 100 : Math.min(100, Math.max(0, adjusted));
   const severity: Severity = knownMalicious ? 'critical' : severityFromScore(adjusted);

@@ -118,7 +118,7 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
       : '';
   const assessmentNote =
     risk.assessment === 'high-privilege'
-      ? '<p class="muted">High-privilege tool — no qualifying non-test malicious, obfuscation, or suspicious provenance-combo signals triggered escalation. Elevated capabilities are expected only if you intentionally use this extension.</p>'
+      ? '<p class="muted">High-privilege tool — no known-bad, obfuscation, or suspicious provenance-combo signals detected. Elevated capabilities are expected only if you intentionally use this extension.</p>'
       : '';
   const covBadge =
     risk.coverage && risk.coverage.status !== 'complete'

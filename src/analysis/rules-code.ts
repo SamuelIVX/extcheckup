@@ -4,7 +4,7 @@
  */
 
 import type { CodeContext, Finding, FindingCode, Severity } from '../types';
-import { classifyCodeContext, higherCodeContext } from './code-context';
+import { classifyCodeContext } from './code-context';
 import { isCredentialAssignmentLine, sanitizeEvidence } from './evidence';
 import { sortFindings } from './rules-manifest';
 
@@ -320,11 +320,9 @@ export class CodeMatchAggregator {
   }
 
   add(match: CodeMatch): void {
-    const matchContext = classifyCodeContext(match.file, this.mainEntryRel);
     const existing = this.byCode.get(match.code);
     if (existing) {
       existing.count++;
-      existing.context = higherCodeContext(existing.context, matchContext);
     } else {
       this.byCode.set(match.code, {
         code: match.code,
@@ -332,7 +330,7 @@ export class CodeMatchAggregator {
         firstLine: match.line,
         firstEvidence: match.evidence,
         firstDetailOverride: match.detailOverride,
-        context: matchContext,
+        context: classifyCodeContext(match.file, this.mainEntryRel),
         count: 1,
       });
     }

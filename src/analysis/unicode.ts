@@ -86,9 +86,13 @@ function isEmojiZwjStreaming(
  * constant extra memory (streaming single-pass with a 2-codepoint lookbehind).
  *
  * @param text - UTF-8 decoded file contents.
+ * @param byteLength - Optional UTF-8 byte length (avoids recounting when caller has raw buffer).
  * @returns Finding summary with first offending line, or `null` if clean.
  */
-export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null {
+export function detectInvisibleUnicode(
+  text: string,
+  byteLength?: number,
+): InvisibleUnicodeHit | null {
   let line = 1;
   let prev2: number | undefined;
   let prev1: number | undefined;
@@ -201,7 +205,8 @@ export function detectInvisibleUnicode(text: string): InvisibleUnicodeHit | null
     parts.push(`variation selector run U+FE00-U+FE0F/U+E0100-U+E01EF (max run ${maxVsRun})`);
     firstLine = Math.min(firstLine, firstFlaggedVsLine);
   }
-  const zwDensityPer100Kb = zwCount / Math.max(1, text.length / 100_000);
+  const effectiveBytes = byteLength ?? Buffer.byteLength(text, 'utf8');
+  const zwDensityPer100Kb = zwCount / Math.max(1, effectiveBytes / 100_000);
   if (maxZwRun >= 3) {
     parts.push(
       `zero-width character run U+200B/200C/200D/2060/FEFF (max run ${maxZwRun}, total ${zwCount})`,

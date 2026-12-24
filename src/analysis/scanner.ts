@@ -495,7 +495,7 @@ export async function scanExtension(
       continue;
     }
 
-    const unicodeHit = detectInvisibleUnicode(text);
+    const unicodeHit = detectInvisibleUnicode(text, rawBuffer.length);
     if (unicodeHit) {
       recordMatch({
         code: 'INVISIBLE_UNICODE',

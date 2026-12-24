@@ -103,16 +103,31 @@ describe('v0.3.0 trust & scoring calibration', () => {
     expect(risk.assessment).toBe('suspicious');
   });
 
-  it('testOnlyFindingsNeverTriggerEscalation', () => {
-    const ext = makeExt('pub', 'tested', '1.0.0');
+  it('pathBasedContextNeverSuppressesEscalation', () => {
+    const ext = makeExt('pub', 'scripts-evasion', '1.0.0');
     const risk = scoreExtension(ext, [
       finding('CRYPTO_DECRYPT', { severity: 'high', codeContext: 'test-or-script' }),
       finding('EVAL', { codeContext: 'test-or-script' }),
       finding('NETWORK_REQUEST', { codeContext: 'test-or-script' }),
     ]);
-    expect(risk.assessment).not.toBe('suspicious');
-    expect(risk.severity).toBe('medium');
-    expect(risk.score).toBe(46);
+    expect(risk.assessment).toBe('suspicious');
+    expect(risk.severity).toBe('critical');
+    expect(risk.score).toBe(80);
+  });
+
+  it('moderatePrivilegeCapReasonMatchesAssessment', () => {
+    const ext = makeExt('pub', 'mod', '1.0.0');
+    const risk = scoreExtension(ext, [
+      finding('EVAL'),
+      finding('NEW_FUNCTION'),
+      finding('DYNAMIC_REQUIRE'),
+      finding('BASE64_BLOB'),
+    ]);
+    expect(risk.assessment).toBe('moderate-privilege');
+    expect(risk.score).toBe(54);
+    const capReason = risk.reasons.find((r) => r.contribution < 0);
+    expect(capReason?.text).toContain('moderate-privilege');
+    expect(capReason?.text).not.toContain('high-privilege');
   });
 
   it('installScriptsClassifiedAsRuntimeAndEscalate', () => {
@@ -154,6 +169,10 @@ describe('v0.3.0 trust & scoring calibration', () => {
     // Small file with 12 scattered zero-width chars (high density) is flagged.
     const smallDense = `const s = "${'a\u200B'.repeat(12)}";`;
     expect(detectInvisibleUnicode(smallDense)).not.toBeNull();
+
+    // Multibyte UTF-8 file (~600 KB UTF-8 bytes) with 12 scattered ZW chars is clean by byte density.
+    const multibyteClean = `/*${'界'.repeat(200_000)}${'x\u200B'.repeat(12)}*/`;
+    expect(detectInvisibleUnicode(multibyteClean)).toBeNull();
   });
 
   it('mainEntryUnderScriptsClassifiedAsRuntimeAndEscalates', () => {
