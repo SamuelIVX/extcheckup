@@ -96,11 +96,25 @@ export type WorkerTask =
       readonly options: SerializedScanOptions;
     }
   | {
+      readonly type: 'scanPool';
+    }
+  | {
       readonly type: 'scan';
+      readonly taskId?: number;
       readonly installationKey: string;
       readonly extension: InstalledExtension;
       readonly options: Omit<ScanOptions, 'onPartial'>;
     };
+
+export type PoolCommand =
+  | {
+      readonly type: 'scan';
+      readonly taskId: number;
+      readonly installationKey: string;
+      readonly extension: InstalledExtension;
+      readonly options: Omit<ScanOptions, 'onPartial'>;
+    }
+  | { readonly type: 'shutdown' };
 
 export type WorkerResponse =
   | { readonly type: 'prepared'; readonly prepared: PreparedScan }
@@ -109,6 +123,7 @@ export type WorkerResponse =
   | { readonly type: 'cacheWrite'; readonly payload: CachePayload }
   | {
       readonly type: 'partial';
+      readonly taskId?: number;
       readonly installationKey: string;
       readonly findings: readonly Finding[];
       readonly diagnostics: readonly ScanDiagnostic[];
@@ -116,11 +131,13 @@ export type WorkerResponse =
     }
   | {
       readonly type: 'scanned';
+      readonly taskId?: number;
       readonly installationKey: string;
       readonly result: ScanResult;
     }
   | {
       readonly type: 'error';
+      readonly taskId?: number;
       readonly installationKey?: string;
       readonly message: string;
     };
@@ -270,11 +287,56 @@ async function runTask(task: WorkerTask): Promise<void> {
     return;
   }
 
+  if (task.type === 'scanPool') {
+    const port = parentPort;
+    if (!port) return;
+    port.on('message', (cmd: PoolCommand) => {
+      if (cmd.type === 'shutdown') {
+        port.close();
+        return;
+      }
+      if (cmd.type === 'scan') {
+        scanExtension(cmd.extension, {
+          ...cmd.options,
+          onPartial: (snapshot) => {
+            post({
+              type: 'partial',
+              taskId: cmd.taskId,
+              installationKey: cmd.installationKey,
+              findings: snapshot.findings,
+              diagnostics: snapshot.diagnostics,
+              stats: snapshot.stats,
+            });
+          },
+        })
+          .then((result) => {
+            post({
+              type: 'scanned',
+              taskId: cmd.taskId,
+              installationKey: cmd.installationKey,
+              result,
+            });
+          })
+          .catch((err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            post({
+              type: 'error',
+              taskId: cmd.taskId,
+              installationKey: cmd.installationKey,
+              message,
+            });
+          });
+      }
+    });
+    return;
+  }
+
   const result = await scanExtension(task.extension, {
     ...task.options,
     onPartial: (snapshot) => {
       post({
         type: 'partial',
+        ...(task.taskId !== undefined ? { taskId: task.taskId } : {}),
         installationKey: task.installationKey,
         findings: snapshot.findings,
         diagnostics: snapshot.diagnostics,
@@ -282,7 +344,12 @@ async function runTask(task: WorkerTask): Promise<void> {
       });
     },
   });
-  post({ type: 'scanned', installationKey: task.installationKey, result });
+  post({
+    type: 'scanned',
+    ...(task.taskId !== undefined ? { taskId: task.taskId } : {}),
+    installationKey: task.installationKey,
+    result,
+  });
 }
 
 if (parentPort && workerData) {
@@ -291,7 +358,12 @@ if (parentPort && workerData) {
     const message = err instanceof Error ? err.message : String(err);
     post({
       type: 'error',
-      ...(task.type === 'scan' ? { installationKey: task.installationKey } : {}),
+      ...(task.type === 'scan'
+        ? {
+            ...(task.taskId !== undefined ? { taskId: task.taskId } : {}),
+            installationKey: task.installationKey,
+          }
+        : {}),
       message,
     });
   });

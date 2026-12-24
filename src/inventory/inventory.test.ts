@@ -867,4 +867,90 @@ describe('Spec 02 — discoverExtensions', () => {
       ['pub.multi-1.0.0', 'older-version'],
     ]);
   });
+
+  it('extensionlessAndDirectoryIndexMainResolved', async () => {
+    const root = makeTempDir();
+    const extJsDir = writeExt(root, 'pub.extless-1.0.0', {
+      publisher: 'pub',
+      name: 'extless',
+      version: '1.0.0',
+      main: './out/extension',
+    });
+    mkdirSync(join(extJsDir, 'out'), { recursive: true });
+    const extJsFile = join(extJsDir, 'out', 'extension.js');
+    writeFileSync(extJsFile, 'module.exports = {};', 'utf8');
+
+    const loadedExtless = await loadExtension(extJsDir, realpathSync(root), 'custom');
+    expect(loadedExtless.extension?.mainEntry).toBe(realpathSync(extJsFile));
+    expect(loadedExtless.diagnostics).toEqual([]);
+
+    const dirIdxDir = writeExt(root, 'pub.diridx-1.0.0', {
+      publisher: 'pub',
+      name: 'diridx',
+      version: '1.0.0',
+      main: './dist',
+    });
+    mkdirSync(join(dirIdxDir, 'dist'), { recursive: true });
+    const dirIdxFile = join(dirIdxDir, 'dist', 'index.js');
+    writeFileSync(dirIdxFile, 'module.exports = {};', 'utf8');
+
+    const loadedDirIdx = await loadExtension(dirIdxDir, realpathSync(root), 'custom');
+    expect(loadedDirIdx.extension?.mainEntry).toBe(realpathSync(dirIdxFile));
+    expect(loadedDirIdx.diagnostics).toEqual([]);
+  });
+
+  it('siblingFileAndDirPackageJsonOrderAndEscapeRejection', async () => {
+    const root = makeTempDir();
+    // 1. Sibling `dist.js` wins over `dist/index.js`.
+    const siblingDir = writeExt(root, 'pub.sibling-1.0.0', {
+      publisher: 'pub',
+      name: 'sibling',
+      version: '1.0.0',
+      main: './dist',
+    });
+    mkdirSync(join(siblingDir, 'dist'), { recursive: true });
+    writeFileSync(join(siblingDir, 'dist', 'index.js'), 'module.exports = {};', 'utf8');
+    const siblingFile = join(siblingDir, 'dist.js');
+    writeFileSync(siblingFile, 'module.exports = {};', 'utf8');
+
+    const loadedSibling = await loadExtension(siblingDir, realpathSync(root), 'custom');
+    expect(loadedSibling.extension?.mainEntry).toBe(realpathSync(siblingFile));
+
+    // 2. `dist/package.json` `main` wins over `dist/index.js`.
+    const pkgDir = writeExt(root, 'pub.dirpkg-1.0.0', {
+      publisher: 'pub',
+      name: 'dirpkg',
+      version: '1.0.0',
+      main: './dist',
+    });
+    mkdirSync(join(pkgDir, 'dist'), { recursive: true });
+    writeFileSync(join(pkgDir, 'dist', 'index.js'), 'module.exports = {};', 'utf8');
+    const pkgMainFile = join(pkgDir, 'dist', 'extension.js');
+    writeFileSync(pkgMainFile, 'module.exports = {};', 'utf8');
+    writeFileSync(
+      join(pkgDir, 'dist', 'package.json'),
+      JSON.stringify({ main: './extension.js' }),
+      'utf8',
+    );
+
+    const loadedPkg = await loadExtension(pkgDir, realpathSync(root), 'custom');
+    expect(loadedPkg.extension?.mainEntry).toBe(realpathSync(pkgMainFile));
+
+    // 3. Escaping symlink stops resolution instead of falling back to `entry.js`.
+    const outsideDir = makeTempDir();
+    const outsideFile = join(outsideDir, 'evil.js');
+    writeFileSync(outsideFile, 'module.exports = {};', 'utf8');
+    const escDir = writeExt(root, 'pub.esc-1.0.0', {
+      publisher: 'pub',
+      name: 'esc',
+      version: '1.0.0',
+      main: './entry',
+    });
+    symlinkSync(outsideFile, join(escDir, 'entry'));
+    writeFileSync(join(escDir, 'entry.js'), 'module.exports = {};', 'utf8');
+
+    const loadedEsc = await loadExtension(escDir, realpathSync(root), 'custom');
+    expect(loadedEsc.extension?.mainEntry).toBeNull();
+    expect(loadedEsc.diagnostics.some((d) => d.message.includes('resolves outside'))).toBe(true);
+  });
 });

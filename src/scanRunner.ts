@@ -12,6 +12,7 @@ import type * as vscode from 'vscode';
 import type { ScanResult } from './analysis/scanner';
 import { classifyCodeCoverage, finalizeScan } from './scan';
 import type {
+  PoolCommand,
   PreparedScan,
   SerializedEnrichPartial,
   SerializedEnrichResult,
@@ -273,177 +274,224 @@ export async function runScanInWorker(opts: RunScanInWorkerOptions): Promise<Sca
           })
         : Promise.resolve();
 
-    // 3. Bounded pool of per-extension static scan workers.
+    // 3. Persistent bounded pool of reusable scan workers (respawns on timeout/crash).
     const total = prepared.extensions.length;
     let nextIdx = 0;
+    let nextTaskId = 1;
     let done = 0;
     const poolSize = Math.min(Math.max(1, options.config.concurrency), Math.max(1, total));
+    const scanTaskOptions = {
+      maxFileBytes: options.config.maxFileBytes,
+      maxFilesPerExtension: options.config.maxFilesPerExtension,
+      maxTotalBytesPerExtension: options.config.maxTotalBytesPerExtension,
+      timeoutMs: options.config.timeoutMs,
+      concurrency: options.config.concurrency,
+    };
 
-    const runOneScan = (ext: InstalledExtension): Promise<void> =>
-      new Promise<void>((resolve) => {
-        let settled = false;
-        let lastPartial: ScanResult | null = null;
-
-        const worker = new Worker(workerFile, {
-          workerData: {
-            type: 'scan',
-            installationKey: ext.installationKey,
-            extension: ext,
-            options: {
-              maxFileBytes: options.config.maxFileBytes,
-              maxFilesPerExtension: options.config.maxFilesPerExtension,
-              maxTotalBytesPerExtension: options.config.maxTotalBytesPerExtension,
-              timeoutMs: options.config.timeoutMs,
-              concurrency: options.config.concurrency,
-            },
-          } satisfies WorkerTask,
-        });
-        activeWorkers.add(worker);
-
-        const timer = setTimeout(
-          () => {
-            if (settled) return;
-            settled = true;
-            const partial = lastPartial ?? emptyScanResult(true);
-            codeResults.set(ext.installationKey, {
-              findings: partial.findings,
-              diagnostics: partial.diagnostics,
-              stats: { ...partial.stats, truncated: true, timedOut: true },
-            });
-            coverageByExtension.set(ext.installationKey, {
-              status: 'partial',
-              reason: `Hard timeout after ${options.config.timeoutMs + GRACE_MS} ms.`,
-            });
-            diagnostics.push({
-              level: 'warn',
-              message: `Extension scan hard-timed out after ${options.config.timeoutMs + GRACE_MS} ms for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}.`,
-              path: ext.installDir,
-            });
-            // Keep slot and activeWorkers ownership until termination finishes.
-            void worker
-              .terminate()
-              .catch(() => 0)
-              .finally(() => {
-                activeWorkers.delete(worker);
-                done++;
-                onProgress?.(done, total);
-                resolve();
-              });
-          },
-          clampedDelay(options.config.timeoutMs + GRACE_MS),
-        );
-
-        const finish = (cb: () => void): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          activeWorkers.delete(worker);
-          cb();
-          done++;
-          onProgress?.(done, total);
-          resolve();
-        };
-
-        worker.on('message', (msg: WorkerResponse) => {
-          if (msg.type === 'partial') {
-            lastPartial = {
-              findings: msg.findings,
-              diagnostics: msg.diagnostics,
-              stats: msg.stats,
-            };
-          } else if (msg.type === 'scanned') {
-            finish(() => {
-              codeResults.set(ext.installationKey, msg.result);
-              coverageByExtension.set(ext.installationKey, classifyCodeCoverage(msg.result));
-            });
-          } else if (msg.type === 'error') {
-            finish(() => {
-              // Crash preserves last partial snapshot with stats.timedOut unchanged, marked truncated.
-              if (lastPartial) {
-                codeResults.set(ext.installationKey, {
-                  ...lastPartial,
-                  stats: { ...lastPartial.stats, truncated: true },
-                });
-                coverageByExtension.set(ext.installationKey, {
-                  status: 'partial',
-                  reason: `Scan worker failed: ${msg.message}`,
-                });
-              } else {
-                coverageByExtension.set(ext.installationKey, {
-                  status: 'failed',
-                  reason: `Scan worker failed: ${msg.message}`,
-                });
-              }
-              diagnostics.push({
-                level: 'error',
-                message: `Scan worker failed for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}: ${msg.message}`,
-                path: ext.installDir,
-              });
-            });
-          }
-        });
-        worker.on('error', (err) => {
-          const message = err instanceof Error ? err.message : String(err);
-          finish(() => {
-            if (lastPartial) {
-              codeResults.set(ext.installationKey, {
-                ...lastPartial,
-                stats: { ...lastPartial.stats, truncated: true },
-              });
-              coverageByExtension.set(ext.installationKey, {
-                status: 'partial',
-                reason: `Scan worker crashed: ${message}`,
-              });
-            } else {
-              coverageByExtension.set(ext.installationKey, {
-                status: 'failed',
-                reason: `Scan worker crashed: ${message}`,
-              });
-            }
-            diagnostics.push({
-              level: 'error',
-              message: `Scan worker crashed for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}: ${message}`,
-              path: ext.installDir,
-            });
-          });
-        });
-        worker.on('exit', (code) => {
-          if (!settled) {
-            finish(() => {
-              if (lastPartial) {
-                codeResults.set(ext.installationKey, {
-                  ...lastPartial,
-                  stats: { ...lastPartial.stats, truncated: true },
-                });
-                coverageByExtension.set(ext.installationKey, {
-                  status: 'partial',
-                  reason: `Scan worker exited unexpectedly (${code}).`,
-                });
-              } else {
-                coverageByExtension.set(ext.installationKey, {
-                  status: 'failed',
-                  reason: `Scan worker exited unexpectedly (${code}).`,
-                });
-              }
-              diagnostics.push({
-                level: 'error',
-                message: `Scan worker exited unexpectedly (${code}) for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}.`,
-                path: ext.installDir,
-              });
-            });
-          }
-        });
+    const spawnScanWorker = (): Worker => {
+      const w = new Worker(workerFile, {
+        workerData: { type: 'scanPool' } satisfies WorkerTask,
       });
+      activeWorkers.add(w);
+      return w;
+    };
+
+    const runOnSlot = async (): Promise<void> => {
+      let worker: Worker | null = null;
+      try {
+        while (!cancelled && !stopped && nextIdx < total) {
+          const idx = nextIdx++;
+          const ext = prepared.extensions[idx];
+          if (!ext) break;
+          if (!worker) {
+            worker = spawnScanWorker();
+          }
+          const currentWorker = worker;
+          const taskId = nextTaskId++;
+
+          const shouldReplace = await new Promise<boolean>((resolve) => {
+            let settled = false;
+            let lastPartial: ScanResult | null = null;
+
+            const onMessage = (msg: WorkerResponse): void => {
+              if (msg.type !== 'partial' && msg.type !== 'scanned' && msg.type !== 'error') return;
+              if (msg.taskId !== taskId) return;
+              if (msg.type === 'partial') {
+                lastPartial = {
+                  findings: msg.findings,
+                  diagnostics: msg.diagnostics,
+                  stats: msg.stats,
+                };
+              } else if (msg.type === 'scanned') {
+                finish(false, () => {
+                  codeResults.set(ext.installationKey, msg.result);
+                  coverageByExtension.set(ext.installationKey, classifyCodeCoverage(msg.result));
+                });
+              } else if (msg.type === 'error') {
+                finish(false, () => {
+                  // Crash/error preserves last partial snapshot with stats.timedOut unchanged, marked truncated.
+                  if (lastPartial) {
+                    codeResults.set(ext.installationKey, {
+                      ...lastPartial,
+                      stats: { ...lastPartial.stats, truncated: true },
+                    });
+                    coverageByExtension.set(ext.installationKey, {
+                      status: 'partial',
+                      reason: `Scan worker failed: ${msg.message}`,
+                    });
+                  } else {
+                    coverageByExtension.set(ext.installationKey, {
+                      status: 'failed',
+                      reason: `Scan worker failed: ${msg.message}`,
+                    });
+                  }
+                  diagnostics.push({
+                    level: 'error',
+                    message: `Scan worker failed for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}: ${msg.message}`,
+                    path: ext.installDir,
+                  });
+                });
+              }
+            };
+
+            const onError = (err: unknown): void => {
+              const message = err instanceof Error ? err.message : String(err);
+              finish(true, () => {
+                if (lastPartial) {
+                  codeResults.set(ext.installationKey, {
+                    ...lastPartial,
+                    stats: { ...lastPartial.stats, truncated: true },
+                  });
+                  coverageByExtension.set(ext.installationKey, {
+                    status: 'partial',
+                    reason: `Scan worker crashed: ${message}`,
+                  });
+                } else {
+                  coverageByExtension.set(ext.installationKey, {
+                    status: 'failed',
+                    reason: `Scan worker crashed: ${message}`,
+                  });
+                }
+                diagnostics.push({
+                  level: 'error',
+                  message: `Scan worker crashed for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}: ${message}`,
+                  path: ext.installDir,
+                });
+              });
+            };
+
+            const onExit = (code: number): void => {
+              if (!settled) {
+                finish(true, () => {
+                  if (lastPartial) {
+                    codeResults.set(ext.installationKey, {
+                      ...lastPartial,
+                      stats: { ...lastPartial.stats, truncated: true },
+                    });
+                    coverageByExtension.set(ext.installationKey, {
+                      status: 'partial',
+                      reason: `Scan worker exited unexpectedly (${code}).`,
+                    });
+                  } else {
+                    coverageByExtension.set(ext.installationKey, {
+                      status: 'failed',
+                      reason: `Scan worker exited unexpectedly (${code}).`,
+                    });
+                  }
+                  diagnostics.push({
+                    level: 'error',
+                    message: `Scan worker exited unexpectedly (${code}) for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}.`,
+                    path: ext.installDir,
+                  });
+                });
+              }
+            };
+
+            const detachListeners = (): void => {
+              currentWorker.off('message', onMessage);
+              currentWorker.off('error', onError);
+              currentWorker.off('exit', onExit);
+            };
+
+            const timer = setTimeout(
+              () => {
+                if (settled) return;
+                settled = true;
+                detachListeners();
+                const partial = lastPartial ?? emptyScanResult(true);
+                codeResults.set(ext.installationKey, {
+                  findings: partial.findings,
+                  diagnostics: partial.diagnostics,
+                  stats: { ...partial.stats, truncated: true, timedOut: true },
+                });
+                coverageByExtension.set(ext.installationKey, {
+                  status: 'partial',
+                  reason: `Hard timeout after ${options.config.timeoutMs + GRACE_MS} ms.`,
+                });
+                diagnostics.push({
+                  level: 'warn',
+                  message: `Extension scan hard-timed out after ${options.config.timeoutMs + GRACE_MS} ms for ${ext.id.publisher}.${ext.id.name}@${ext.id.version}.`,
+                  path: ext.installDir,
+                });
+                // Keep slot and activeWorkers ownership until termination finishes.
+                void currentWorker
+                  .terminate()
+                  .catch(() => 0)
+                  .finally(() => {
+                    activeWorkers.delete(currentWorker);
+                    done++;
+                    onProgress?.(done, total);
+                    resolve(true);
+                  });
+              },
+              clampedDelay(options.config.timeoutMs + GRACE_MS),
+            );
+
+            const finish = (replaceWorker: boolean, cb: () => void): void => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              detachListeners();
+              if (replaceWorker) {
+                activeWorkers.delete(currentWorker);
+              }
+              cb();
+              done++;
+              onProgress?.(done, total);
+              resolve(replaceWorker);
+            };
+
+            currentWorker.on('message', onMessage);
+            currentWorker.on('error', onError);
+            currentWorker.on('exit', onExit);
+            currentWorker.postMessage({
+              type: 'scan',
+              taskId,
+              installationKey: ext.installationKey,
+              extension: ext,
+              options: scanTaskOptions,
+            } satisfies PoolCommand);
+          });
+
+          if (shouldReplace) {
+            worker = null;
+          }
+        }
+      } finally {
+        if (worker) {
+          activeWorkers.delete(worker);
+          try {
+            worker.postMessage({ type: 'shutdown' } satisfies PoolCommand);
+          } catch {
+            // Worker may already be exiting.
+          }
+          await worker.terminate().catch(() => 0);
+        }
+      }
+    };
 
     let stopped = false;
-    const workers = Array.from({ length: total === 0 ? 0 : poolSize }, async () => {
-      while (!cancelled && !stopped && nextIdx < total) {
-        const idx = nextIdx++;
-        const ext = prepared.extensions[idx];
-        if (!ext) break;
-        await runOneScan(ext);
-      }
-    });
+    const workers = Array.from({ length: total === 0 ? 0 : poolSize }, () => runOnSlot());
 
     try {
       await Promise.all([...workers, enrichPromise]);

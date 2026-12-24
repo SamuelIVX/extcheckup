@@ -420,13 +420,39 @@ function precollectScopeBindings(
   }
 }
 
+const NON_CHILD_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'loc',
+  'start',
+  'end',
+  'range',
+  'raw',
+  'name',
+  'operator',
+  'kind',
+  'method',
+  'shorthand',
+  'computed',
+  'static',
+  'async',
+  'generator',
+  'optional',
+  'prefix',
+  'sourceType',
+  'directive',
+  'regex',
+]);
+
 function collectDirectChildNodes(node: AstNode): AstNode[] {
   const children: AstNode[] = [];
-  for (const value of Object.values(node)) {
+  for (const key in node) {
+    if (NON_CHILD_KEYS.has(key)) continue;
+    const value = node[key];
     if (isAstNode(value)) {
       children.push(value);
     } else if (Array.isArray(value)) {
-      for (const item of value) {
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
         if (isAstNode(item)) children.push(item);
       }
     }
@@ -446,6 +472,7 @@ export function walkAst(
   deadlineMs: number,
   record: (match: CodeMatch) => void,
   sourceLines?: readonly string[],
+  getLineText?: (lineNo: number) => string,
 ): void {
   if (!isAstNode(program)) return;
 
@@ -455,10 +482,10 @@ export function walkAst(
 
   const sensitiveLineCache = new Map<number, boolean>();
   const isLineSensitive = (lineNo: number): boolean => {
-    if (!sourceLines) return false;
+    if (!sourceLines && !getLineText) return false;
     const cached = sensitiveLineCache.get(lineNo);
     if (cached !== undefined) return cached;
-    const lineText = sourceLines[lineNo - 1] ?? '';
+    const lineText = getLineText ? getLineText(lineNo) : (sourceLines?.[lineNo - 1] ?? '');
     const sensitive = isCredentialAssignmentLine(lineText);
     sensitiveLineCache.set(lineNo, sensitive);
     return sensitive;

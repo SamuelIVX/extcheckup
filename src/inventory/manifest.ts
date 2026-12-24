@@ -307,42 +307,141 @@ export async function loadExtension(
         path: manifestReal,
       });
     } else {
-      try {
-        const mainReal = await realpath(mainCandidate);
-        if (!isInside(installDirReal, mainReal)) {
-          diagnostics.push({
-            level: 'warn',
-            message: `Ignoring main entry "${manifest.main}" because it resolves outside the install directory.`,
-            path: manifestReal,
-          });
-        } else {
-          const mainStat = await stat(mainReal);
-          if (!mainStat.isFile()) {
-            diagnostics.push({
-              level: 'warn',
-              message: `Ignoring main entry "${manifest.main}" because it is not a regular file.`,
-              path: mainReal,
-            });
-          } else {
-            mainEntry = mainReal;
+      const fileCandidates = [
+        mainCandidate,
+        `${mainCandidate}.js`,
+        `${mainCandidate}.cjs`,
+        `${mainCandidate}.mjs`,
+      ];
+      let sawDirectory: string | null = null;
+      let sawEscaping = false;
+      let sawUnreadable: string | null = null;
+      let resolvedMain: string | null = null;
+
+      // 1. Node resolves file candidates before directory candidates.
+      for (const candidate of fileCandidates) {
+        if (!isInside(installDirReal, candidate)) {
+          sawEscaping = true;
+          break;
+        }
+        try {
+          const candidateReal = await realpath(candidate);
+          if (!isInside(installDirReal, candidateReal)) {
+            sawEscaping = true;
+            break;
+          }
+          const candidateStat = await stat(candidateReal);
+          if (candidateStat.isFile()) {
+            resolvedMain = candidateReal;
+            break;
+          }
+          if (candidateStat.isDirectory() && candidate === mainCandidate) {
+            sawDirectory = candidateReal;
+          }
+        } catch (err) {
+          if (!isEnoent(err) && sawUnreadable === null) {
+            sawUnreadable = err instanceof Error ? err.message : String(err);
           }
         }
-      } catch (err) {
-        if (!isEnoent(err)) {
-          const message = err instanceof Error ? err.message : String(err);
-          diagnostics.push({
-            level: 'warn',
-            message: `Ignoring unreadable main entry "${manifest.main}": ${message}`,
-            path: manifestReal,
-          });
+      }
+
+      // 2. Only inspect the directory if no file candidate matched and nothing escaped.
+      if (resolvedMain === null && !sawEscaping && sawDirectory !== null) {
+        const dirCandidates: string[] = [];
+        const dirPkgPath = join(sawDirectory, 'package.json');
+        if (isInside(installDirReal, dirPkgPath)) {
+          try {
+            const dirPkgReal = await realpath(dirPkgPath);
+            if (!isInside(installDirReal, dirPkgReal)) {
+              sawEscaping = true;
+            } else {
+              const rawDirPkg = await readFile(dirPkgReal, 'utf8');
+              const parsed = JSON.parse(rawDirPkg) as unknown;
+              if (
+                parsed !== null &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed) &&
+                typeof (parsed as Record<string, unknown>).main === 'string'
+              ) {
+                const dirMain = ((parsed as Record<string, unknown>).main as string).trim();
+                if (dirMain.length > 0) {
+                  const dirMainBase = resolve(sawDirectory, dirMain);
+                  dirCandidates.push(
+                    dirMainBase,
+                    `${dirMainBase}.js`,
+                    `${dirMainBase}.cjs`,
+                    `${dirMainBase}.mjs`,
+                  );
+                }
+              }
+            }
+          } catch (pkgErr) {
+            if (!isEnoent(pkgErr) && sawUnreadable === null) {
+              sawUnreadable = pkgErr instanceof Error ? pkgErr.message : String(pkgErr);
+            }
+          }
         } else {
-          diagnostics.push({
-            level: 'warn',
-            message: `Ignoring missing main entry "${manifest.main}".`,
-            path: manifestReal,
-          });
+          sawEscaping = true;
         }
-        mainEntry = null;
+
+        if (!sawEscaping) {
+          dirCandidates.push(
+            join(sawDirectory, 'index.js'),
+            join(sawDirectory, 'index.cjs'),
+            join(sawDirectory, 'index.mjs'),
+          );
+
+          for (const dirCandidate of dirCandidates) {
+            if (!isInside(installDirReal, dirCandidate)) {
+              sawEscaping = true;
+              break;
+            }
+            try {
+              const dirReal = await realpath(dirCandidate);
+              if (!isInside(installDirReal, dirReal)) {
+                sawEscaping = true;
+                break;
+              }
+              const dirStat = await stat(dirReal);
+              if (dirStat.isFile()) {
+                resolvedMain = dirReal;
+                break;
+              }
+            } catch (dirErr) {
+              if (!isEnoent(dirErr) && sawUnreadable === null) {
+                sawUnreadable = dirErr instanceof Error ? dirErr.message : String(dirErr);
+              }
+            }
+          }
+        }
+      }
+
+      if (resolvedMain !== null) {
+        mainEntry = resolvedMain;
+      } else if (sawEscaping) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring main entry "${manifest.main}" because it resolves outside the install directory.`,
+          path: manifestReal,
+        });
+      } else if (sawDirectory !== null) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring main entry "${manifest.main}" because it is not a regular file.`,
+          path: sawDirectory,
+        });
+      } else if (sawUnreadable !== null) {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring unreadable main entry "${manifest.main}": ${sawUnreadable}`,
+          path: manifestReal,
+        });
+      } else {
+        diagnostics.push({
+          level: 'warn',
+          message: `Ignoring missing main entry "${manifest.main}".`,
+          path: manifestReal,
+        });
       }
     }
   }

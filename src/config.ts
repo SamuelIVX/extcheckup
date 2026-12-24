@@ -27,7 +27,7 @@ export const DEFAULT_CONFIG: ExtCheckupConfig = {
   maxFilesPerExtension: 5_000,
   maxTotalBytesPerExtension: 100_000_000,
   timeoutMs: 20_000,
-  concurrency: 4,
+  concurrency: 2,
   severityThreshold: 'info',
   exportDirectory: '',
 };

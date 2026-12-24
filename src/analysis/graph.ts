@@ -150,8 +150,16 @@ interface DeliveryPathResult {
   readonly hasTransitive: boolean;
 }
 
-function formatPath(pathKeys: readonly string[]): string {
-  return pathKeys.join(' → ');
+function formatNodeLabel(key: string, nodes: ReadonlyMap<string, InstalledExtension>): string {
+  const ext = nodes.get(key);
+  return ext ? `${ext.id.publisher}.${ext.id.name}@${ext.id.version}` : key;
+}
+
+function formatPath(
+  pathKeys: readonly string[],
+  nodes: ReadonlyMap<string, InstalledExtension>,
+): string {
+  return pathKeys.map((key) => formatNodeLabel(key, nodes)).join(' → ');
 }
 
 function enumerateDeliveryPaths(
@@ -159,12 +167,13 @@ function enumerateDeliveryPaths(
   directSources: readonly string[],
   sortedNodes: readonly string[],
   outgoing: ReadonlyMap<string, readonly string[]>,
+  nodes: ReadonlyMap<string, InstalledExtension>,
 ): DeliveryPathResult {
   const uniqueDirect = [...new Set(directSources)].sort(compareStrings);
   if (uniqueDirect.length > MAX_DELIVERY_PATHS) {
     const retained = uniqueDirect
       .slice(0, MAX_DELIVERY_PATHS)
-      .map((src) => formatPath([src, targetKey]));
+      .map((src) => formatPath([src, targetKey], nodes));
     return {
       paths: retained,
       detail: `Referenced directly via ${retained.join('; ')} (showing first ${MAX_DELIVERY_PATHS} of at least ${uniqueDirect.length} direct references).`,
@@ -176,7 +185,7 @@ function enumerateDeliveryPaths(
   const seenPaths = new Set<string>();
   const retainedPaths: string[] = [];
   for (const src of uniqueDirect) {
-    const formatted = formatPath([src, targetKey]);
+    const formatted = formatPath([src, targetKey], nodes);
     if (!seenPaths.has(formatted)) {
       seenPaths.add(formatted);
       retainedPaths.push(formatted);
@@ -225,7 +234,7 @@ function enumerateDeliveryPaths(
         if (currentPath.length >= 2) {
           hasTransitive = true;
         }
-        const formatted = formatPath([...currentPath, next]);
+        const formatted = formatPath([...currentPath, next], nodes);
         if (!seenPaths.has(formatted)) {
           if (retainedPaths.length < MAX_DELIVERY_PATHS) {
             seenPaths.add(formatted);
@@ -469,7 +478,7 @@ export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult {
   const sortedTargets = [...incomingSources.keys()].sort(compareStrings);
   for (const targetKey of sortedTargets) {
     const sources = incomingSources.get(targetKey) ?? [];
-    const result = enumerateDeliveryPaths(targetKey, sources, sortedNodes, outgoing);
+    const result = enumerateDeliveryPaths(targetKey, sources, sortedNodes, outgoing, graph.nodes);
     if (result.hitCap) {
       diagnostics.push({
         level: 'info',
@@ -502,7 +511,7 @@ export function analyzeGraph(graph: DependencyGraph): GraphAnalysisResult {
 
   for (const cycle of cycles) {
     const first = cycle[0] ?? '';
-    const pathText = formatPath([...cycle, first]);
+    const pathText = formatPath([...cycle, first], graph.nodes);
     for (const member of cycle) {
       pushFinding(findingsRaw, member, {
         code: 'DEPENDENCY_CYCLE',
