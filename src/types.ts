@@ -222,6 +222,27 @@ export interface UnindexedCandidate {
   readonly reason: 'unindexed' | 'obsolete' | 'older-version' | 'duplicate-version';
 }
 
+export interface ReportDiffEntry {
+  readonly id: string; // publisher.name
+  readonly fork: EditorFork;
+  readonly previousVersion?: string;
+  readonly version: string;
+  readonly previousScore?: number;
+  readonly score: number;
+  readonly previousSeverity?: Severity;
+  readonly severity: Severity;
+  readonly previousAssessment?: AssessmentLabel;
+  readonly assessment?: AssessmentLabel;
+  readonly newFindingCodes: readonly FindingCode[];
+}
+
+export interface ReportDiff {
+  readonly previousGeneratedAt: string;
+  readonly added: readonly ReportDiffEntry[];
+  readonly removed: readonly string[]; // "publisher.name@version (fork)"
+  readonly changed: readonly ReportDiffEntry[];
+}
+
 export interface ScanReport {
   readonly schemaVersion?: 1;
   readonly generatedAt: string; // ISO
@@ -235,4 +256,5 @@ export interface ScanReport {
   readonly coverage?: ScanCoverageSummary;
   readonly inventoryFailures?: readonly InventoryFailure[];
   readonly unindexedCandidates?: readonly UnindexedCandidate[];
+  readonly diff?: ReportDiff;
 }

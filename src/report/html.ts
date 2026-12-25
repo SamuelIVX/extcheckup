@@ -132,8 +132,9 @@ function renderExtensionCard(risk: ExtensionRisk, index: number): string {
       ? `<p class="muted">Coverage (${escapeHtml(risk.coverage.status)}): ${escapeHtml(risk.coverage.reason)}</p>`
       : '';
 
+  const assessmentAttr = typeof risk.assessment === 'string' ? risk.assessment : 'low-risk';
   return `
-  <article class="ext-card" data-severity="${escapeHtml(risk.severity)}" data-search="${escapeHtml(searchKey)}">
+  <article class="ext-card" data-severity="${escapeHtml(risk.severity)}" data-assessment="${escapeHtml(assessmentAttr)}" data-search="${escapeHtml(searchKey)}">
     <div class="ext-header">
       <div>
         <span class="badge sev-${escapeHtml(risk.severity)}">${escapeHtml(risk.severity)}</span>
@@ -164,8 +165,19 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
   const cspSource = escapeHtml(options.cspSource);
   const csp = `default-src 'none'; style-src ${cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:;`;
 
+  const flaggedCount = report.extensions.filter(
+    (r) => r.assessment === 'malicious' || r.assessment === 'suspicious',
+  ).length;
+  const highPrivCount = report.extensions.filter((r) => r.assessment === 'high-privilege').length;
+  const modPrivCount = report.extensions.filter(
+    (r) => r.assessment === 'moderate-privilege',
+  ).length;
+
   const summaryButtons = [
     `<button type="button" class="filter-btn active" data-filter="all" aria-pressed="true">all (${report.summary.total})</button>`,
+    `<button type="button" class="filter-btn" data-filter-assessment="flagged" aria-pressed="false">suspicious / malicious (${flaggedCount})</button>`,
+    `<button type="button" class="filter-btn" data-filter-assessment="high-privilege" aria-pressed="false">high privilege (${highPrivCount})</button>`,
+    `<button type="button" class="filter-btn" data-filter-assessment="moderate-privilege" aria-pressed="false">moderate privilege (${modPrivCount})</button>`,
     ...SEVERITY_ORDER.map(
       (sev) =>
         `<button type="button" class="filter-btn" data-filter="${sev}" aria-pressed="false">${sev} (${report.summary[sev]})</button>`,
@@ -224,6 +236,52 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
       — complete: ${report.coverage.complete}, partial: ${report.coverage.partial}, failed: ${report.coverage.failed}, not-started: ${report.coverage.notStarted}, timed-out: ${report.coverage.timedOut}
     </section>`
     : '';
+
+  let diffHtml = '';
+  if (report.diff) {
+    const { diff } = report;
+    const totalChanges = diff.added.length + diff.changed.length + diff.removed.length;
+    if (totalChanges === 0) {
+      diffHtml = `<section class="card" aria-labelledby="diff-heading">
+      <h2 id="diff-heading">Changes since last scan</h2>
+      <p class="muted">No changes since ${escapeHtml(diff.previousGeneratedAt)}.</p>
+    </section>`;
+    } else {
+      const items: string[] = [];
+      for (const entry of diff.added) {
+        const codes =
+          entry.newFindingCodes.length > 0
+            ? ` <span class="muted">[${escapeHtml(entry.newFindingCodes.join(', '))}]</span>`
+            : '';
+        items.push(
+          `<li><span class="badge badge-priv">added</span> <code>${escapeHtml(`${entry.id}@${entry.version}`)}</code> (${escapeHtml(entry.fork)}) — ${escapeHtml(entry.severity)} (${entry.score}/100)${codes}</li>`,
+        );
+      }
+      for (const entry of diff.changed) {
+        const assessDelta =
+          entry.previousAssessment !== entry.assessment
+            ? ` · ${escapeHtml(entry.previousAssessment ?? 'none')} → ${escapeHtml(entry.assessment ?? 'none')}`
+            : '';
+        const codes =
+          entry.newFindingCodes.length > 0
+            ? ` <span class="muted">new: ${escapeHtml(entry.newFindingCodes.join(', '))}</span>`
+            : '';
+        items.push(
+          `<li><span class="badge sev-medium">updated</span> <code>${escapeHtml(entry.id)}</code> (${escapeHtml(entry.fork)}): ${escapeHtml(entry.previousVersion ?? '')} → ${escapeHtml(entry.version)} · ${escapeHtml(entry.previousSeverity ?? '')} (${entry.previousScore ?? 0}) → ${escapeHtml(entry.severity)} (${entry.score})${assessDelta}${codes}</li>`,
+        );
+      }
+      for (const rem of diff.removed) {
+        items.push(
+          `<li><span class="badge sev-info">removed</span> <code>${escapeHtml(rem)}</code></li>`,
+        );
+      }
+      diffHtml = `<section class="card" aria-labelledby="diff-heading">
+      <h2 id="diff-heading">Changes since last scan (${totalChanges})</h2>
+      <p class="muted">Compared against ${escapeHtml(diff.previousGeneratedAt)}.</p>
+      <ul>${items.join('')}</ul>
+    </section>`;
+    }
+  }
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -289,6 +347,7 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
   </header>
   <main>
     ${statusBanner}
+    ${diffHtml}
     ${renderActivity(report)}
     <section aria-labelledby="extensions-heading">
       <h2 id="extensions-heading">Extensions</h2>
@@ -315,16 +374,22 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
       const searchInput = document.getElementById('search-input');
       const countEl = document.getElementById('result-count');
       let activeSeverity = 'all';
+      let activeAssessment = '';
 
       function applyFilters() {
         const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
         let visible = 0;
         for (const card of cards) {
           const sev = card.getAttribute('data-severity') || '';
+          const assess = card.getAttribute('data-assessment') || '';
           const hay = card.getAttribute('data-search') || '';
-          const matchSev = activeSeverity === 'all' || sev === activeSeverity;
+          const matchFilter = activeAssessment
+            ? activeAssessment === 'flagged'
+              ? assess === 'malicious' || assess === 'suspicious'
+              : assess === activeAssessment
+            : activeSeverity === 'all' || sev === activeSeverity;
           const matchText = !query || hay.includes(query);
-          const show = matchSev && matchText;
+          const show = matchFilter && matchText;
           card.hidden = !show;
           if (show) visible++;
         }
@@ -335,7 +400,8 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
 
       for (const btn of filterBtns) {
         btn.addEventListener('click', function () {
-          activeSeverity = btn.getAttribute('data-filter') || 'all';
+          activeAssessment = btn.getAttribute('data-filter-assessment') || '';
+          activeSeverity = activeAssessment ? '' : (btn.getAttribute('data-filter') || 'all');
           for (const b of filterBtns) {
             const isActive = b === btn;
             b.classList.toggle('active', isActive);
