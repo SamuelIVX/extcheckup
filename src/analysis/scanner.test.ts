@@ -554,10 +554,20 @@ describe('Spec 04 — fallback, caps, containment, safety', () => {
 
     const resA = await scanExtension(extA, { ...DEFAULT_SCAN_OPTIONS, fileParseCache: cache });
     expect(cache.size).toBe(1);
+    expect(resA.findings.map((f) => f.code)).toEqual(['CHILD_PROCESS']);
+
+    // Replace cached entry with a sentinel to prove extB replays from cache instead of reparsing.
+    const key = [...cache.keys()][0];
+    if (!key) throw new Error('Expected cache key');
+    cache.set(key, {
+      matches: [{ code: 'EVAL', line: 99, evidence: 'eval("sentinel")' }],
+      parseFailed: false,
+      unicodeHit: null,
+    });
 
     const resB = await scanExtension(extB, { ...DEFAULT_SCAN_OPTIONS, fileParseCache: cache });
     expect(cache.size).toBe(1);
-    expect(resB.findings.map((f) => f.code)).toEqual(resA.findings.map((f) => f.code));
+    expect(resB.findings.map((f) => f.code)).toEqual(['EVAL']);
     // Replayed finding carries extB's real path, not extA's path.
     expect(resB.findings[0]?.file).toBe('nested/b.js');
 

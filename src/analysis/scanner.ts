@@ -17,8 +17,8 @@ import { DeadlineExceeded, walkAst } from './ast-walk';
 import { type CodeMatch, CodeMatchAggregator, runTextFallbackRules } from './rules-code';
 import { detectInvisibleUnicode, type InvisibleUnicodeHit } from './unicode';
 
-export const MAX_PARSE_CACHE_ENTRIES = 2_000;
-export const MAX_CACHED_MATCHES_PER_FILE = 500;
+export const MAX_PARSE_CACHE_ENTRIES = 1_000;
+export const MAX_CACHED_MATCHES_PER_FILE = 100;
 
 export interface CachedFileMatch {
   readonly code: CodeMatch['code'];
