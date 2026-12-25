@@ -4,4 +4,4 @@
  * Kept in sync with `package.json` `version`.
  */
 
-export const TOOL_VERSION: string = '0.3.0';
+export const TOOL_VERSION: string = '0.4.0';

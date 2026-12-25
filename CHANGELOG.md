@@ -4,6 +4,17 @@ All notable changes to ExtCheckup are documented in this file. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-25
+
+### Added
+- Scan diff (`diffReports()`) comparing each scan against the previous saved report, surfacing `newly reported`, `no longer reported`, and `updated` extensions (version, score, severity, assessment deltas, `newFindingCodes`, and `removedFindingCodes`) while preserving separate `custom` roots (PR #26).
+- Webview assessment filter chips (`suspicious / malicious`, `high privilege`, `moderate privilege`) backed by exported pure `matchesCardFilter()` helper (PR #26).
+- Bounded, IDE-agnostic content-addressed SHA-256 intra-scan parse cache (`MAX_PARSE_CACHE_ENTRIES = 1_000`, `MAX_CACHED_MATCHES_PER_FILE = 100`) per persistent `scanPool` worker so byte-identical bundles across all VS Code-compatible forks and shared libraries skip re-decoding, Unicode scanning, parsing, and AST walking (PR #27).
+
+### Changed
+- Tightened `isValidStoredReport()` to allowlist optional `assessment`, `capabilityLevel`, `codeContext`, and validate optional `diff` objects and entries before rendering (PR #26).
+- Added actionable `extCheckup.scan.maxFileBytes` hint on oversized-bundle skip warnings (reporting the 50 MB maximum when a file exceeds it) (PR #26).
+
 ## [0.3.0] — 2026-12-24
 
 ### Added
