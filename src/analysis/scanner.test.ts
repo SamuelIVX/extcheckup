@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { extensionKey, type InstalledExtension } from '../types';
 import { MAX_EVIDENCE_CHARS, sanitizeEvidence } from './evidence';
-import { type ScanOptions, scanExtension } from './scanner';
+import { type FileParseCache, type ScanOptions, scanExtension } from './scanner';
 import { detectInvisibleUnicode } from './unicode';
 
 const tempDirs: string[] = [];
@@ -543,5 +543,29 @@ describe('Spec 04 — fallback, caps, containment, safety', () => {
     expect(codes).toContain('CHILD_PROCESS');
     expect(codes).toContain('EVAL');
     expect(codes).toContain('NEW_FUNCTION');
+  });
+
+  it('contentAddressedParseCacheReusesResultsAndInvalidatesOnChange', async () => {
+    const cache: FileParseCache = new Map();
+    const sharedCode = 'const cp = require("child_process"); cp.exec("ls");';
+    const extA = makeFixtureExt({ 'a.js': sharedCode });
+    const extB = makeFixtureExt({ 'nested/b.js': sharedCode });
+    const extModified = makeFixtureExt({ 'a.js': `${sharedCode} eval("1");` });
+
+    const resA = await scanExtension(extA, { ...DEFAULT_SCAN_OPTIONS, fileParseCache: cache });
+    expect(cache.size).toBe(1);
+
+    const resB = await scanExtension(extB, { ...DEFAULT_SCAN_OPTIONS, fileParseCache: cache });
+    expect(cache.size).toBe(1);
+    expect(resB.findings.map((f) => f.code)).toEqual(resA.findings.map((f) => f.code));
+    // Replayed finding carries extB's real path, not extA's path.
+    expect(resB.findings[0]?.file).toBe('nested/b.js');
+
+    const resMod = await scanExtension(extModified, {
+      ...DEFAULT_SCAN_OPTIONS,
+      fileParseCache: cache,
+    });
+    expect(cache.size).toBe(2);
+    expect(resMod.findings.map((f) => f.code)).toContain('EVAL');
   });
 });

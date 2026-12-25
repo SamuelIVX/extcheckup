@@ -6,6 +6,7 @@
  * Never executes, requires, or imports scanned code.
  */
 
+import { createHash } from 'node:crypto';
 import { constants as fsConstants, type Stats } from 'node:fs';
 import { type FileHandle, open, readdir, realpath } from 'node:fs/promises';
 import { extname, join, relative } from 'node:path';
@@ -14,7 +15,25 @@ import { isInside } from '../inventory/manifest';
 import type { Finding, InstalledExtension, ScanDiagnostic } from '../types';
 import { DeadlineExceeded, walkAst } from './ast-walk';
 import { type CodeMatch, CodeMatchAggregator, runTextFallbackRules } from './rules-code';
-import { detectInvisibleUnicode } from './unicode';
+import { detectInvisibleUnicode, type InvisibleUnicodeHit } from './unicode';
+
+export const MAX_PARSE_CACHE_ENTRIES = 2_000;
+export const MAX_CACHED_MATCHES_PER_FILE = 500;
+
+export interface CachedFileMatch {
+  readonly code: CodeMatch['code'];
+  readonly line: number;
+  readonly evidence?: string;
+  readonly detailOverride?: string;
+}
+
+export interface CachedFileScan {
+  readonly matches: readonly CachedFileMatch[];
+  readonly parseFailed: boolean;
+  readonly unicodeHit: InvisibleUnicodeHit | null;
+}
+
+export type FileParseCache = Map<string, CachedFileScan>;
 
 const UNSUPPORTED_EXECUTABLE_EXTS: ReadonlySet<string> = new Set([
   '.wasm',
@@ -36,6 +55,7 @@ export interface ScanOptions {
   readonly maxTotalBytesPerExtension: number;
   readonly timeoutMs: number;
   readonly concurrency: number;
+  readonly fileParseCache?: FileParseCache;
   readonly onPartial?: (snapshot: {
     readonly findings: readonly Finding[];
     readonly diagnostics: readonly ScanDiagnostic[];
@@ -490,11 +510,61 @@ export async function scanExtension(
       await handle.close();
     }
 
-    const text = UTF8_DECODER.decode(rawBuffer);
     filesRead++;
     bytesRead += rawBuffer.length;
 
+    const extLower = extname(relPath).toLowerCase();
+    const isJs = JS_EXTENSIONS.has(extLower);
+    const cacheKey = options.fileParseCache
+      ? `${isJs ? (extLower === '.cjs' ? 'c' : 'j') : 't'}:${createHash('sha256').update(rawBuffer).digest('hex')}`
+      : null;
+
+    if (cacheKey !== null && options.fileParseCache) {
+      const cached = options.fileParseCache.get(cacheKey);
+      if (cached !== undefined) {
+        if (cached.unicodeHit) {
+          recordMatch({
+            code: 'INVISIBLE_UNICODE',
+            file: relPath,
+            line: cached.unicodeHit.line,
+            detailOverride: cached.unicodeHit.summary,
+          });
+        }
+        if (cached.parseFailed) {
+          diagnostics.push({
+            level: 'info',
+            message: `acorn failed to parse "${relPath}"; ran text-fallback heuristics.`,
+            path: relPath,
+          });
+        }
+        for (const m of cached.matches) {
+          recordMatch({
+            code: m.code,
+            file: relPath,
+            line: m.line,
+            ...(m.evidence !== undefined ? { evidence: m.evidence } : {}),
+            ...(m.detailOverride !== undefined ? { detailOverride: m.detailOverride } : {}),
+          });
+        }
+        emitPartial();
+        continue;
+      }
+    }
+
+    const text = UTF8_DECODER.decode(rawBuffer);
+
     if (text.trim().length === 0) {
+      if (
+        cacheKey !== null &&
+        options.fileParseCache &&
+        options.fileParseCache.size < MAX_PARSE_CACHE_ENTRIES
+      ) {
+        options.fileParseCache.set(cacheKey, {
+          matches: [],
+          parseFailed: false,
+          unicodeHit: null,
+        });
+      }
       emitPartial();
       continue;
     }
@@ -509,9 +579,29 @@ export async function scanExtension(
       });
     }
 
-    const record = recordMatch;
+    let collectedForCache: CachedFileMatch[] | null =
+      cacheKey !== null &&
+      options.fileParseCache &&
+      options.fileParseCache.size < MAX_PARSE_CACHE_ENTRIES
+        ? []
+        : null;
+    const record = (match: CodeMatch): void => {
+      recordMatch(match);
+      if (collectedForCache !== null) {
+        if (collectedForCache.length >= MAX_CACHED_MATCHES_PER_FILE) {
+          collectedForCache = null;
+          return;
+        }
+        collectedForCache.push({
+          code: match.code,
+          line: match.line,
+          ...(match.evidence !== undefined ? { evidence: match.evidence } : {}),
+          ...(match.detailOverride !== undefined ? { detailOverride: match.detailOverride } : {}),
+        });
+      }
+    };
 
-    if (!isJsFile(relPath)) {
+    if (!isJs) {
       const hitFallbackDeadline = runTextFallbackRules(text, relPath, record, deadlineMs);
       if (hitFallbackDeadline) {
         timedOut = true;
@@ -523,6 +613,13 @@ export async function scanExtension(
         });
         emitPartial();
         break;
+      }
+      if (cacheKey !== null && options.fileParseCache && collectedForCache !== null) {
+        options.fileParseCache.set(cacheKey, {
+          matches: collectedForCache,
+          parseFailed: false,
+          unicodeHit,
+        });
       }
       emitPartial();
       continue;
@@ -589,6 +686,14 @@ export async function scanExtension(
         }
         throw err;
       }
+    }
+
+    if (cacheKey !== null && options.fileParseCache && collectedForCache !== null) {
+      options.fileParseCache.set(cacheKey, {
+        matches: collectedForCache,
+        parseFailed: !parsedOk,
+        unicodeHit,
+      });
     }
 
     emitPartial();
