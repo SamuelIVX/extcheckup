@@ -13,6 +13,7 @@ import * as vscode from 'vscode';
 import { readConfig } from './config';
 import { log, showLogs } from './log';
 import { renderReportJson, renderReportMarkdown } from './report';
+import { diffReports } from './report/diff';
 import { runScanInWorker } from './scanRunner';
 import type { SerializedScanOptions } from './scanWorker';
 import type { ScanDiagnostic, ScanReport } from './types';
@@ -74,6 +75,16 @@ function getOrCreateCacheKey(context: vscode.ExtensionContext): Promise<Buffer> 
   pendingCacheKeys.set(context, promise);
   return promise;
 }
+
+const VALID_ASSESSMENTS = new Set([
+  'malicious',
+  'suspicious',
+  'high-privilege',
+  'moderate-privilege',
+  'low-risk',
+]);
+const VALID_CAPABILITY_LEVELS = new Set(['high', 'medium', 'low']);
+const VALID_CODE_CONTEXTS = new Set(['runtime', 'dependency', 'test-or-script']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -173,6 +184,16 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
       return false;
     }
 
+    if (
+      (risk.assessment !== undefined &&
+        (typeof risk.assessment !== 'string' || !VALID_ASSESSMENTS.has(risk.assessment))) ||
+      (risk.capabilityLevel !== undefined &&
+        (typeof risk.capabilityLevel !== 'string' ||
+          !VALID_CAPABILITY_LEVELS.has(risk.capabilityLevel)))
+    ) {
+      return false;
+    }
+
     for (const f of risk.findings) {
       if (
         !isRecord(f) ||
@@ -182,6 +203,8 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
         typeof f.detail !== 'string' ||
         (f.file !== undefined && typeof f.file !== 'string') ||
         (f.line !== undefined && typeof f.line !== 'number') ||
+        (f.codeContext !== undefined &&
+          (typeof f.codeContext !== 'string' || !VALID_CODE_CONTEXTS.has(f.codeContext))) ||
         (f.evidence !== undefined && typeof f.evidence !== 'string') ||
         (f.reference !== undefined && typeof f.reference !== 'string')
       ) {
@@ -240,6 +263,44 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
       ) {
         return false;
       }
+    }
+  }
+
+  if (value.diff !== undefined) {
+    if (
+      !isRecord(value.diff) ||
+      typeof value.diff.previousGeneratedAt !== 'string' ||
+      !Array.isArray(value.diff.added) ||
+      !Array.isArray(value.diff.removed) ||
+      !Array.isArray(value.diff.changed)
+    ) {
+      return false;
+    }
+    if (value.diff.removed.some((item) => typeof item !== 'string')) {
+      return false;
+    }
+    const isValidDiffEntry = (entry: unknown): boolean =>
+      isRecord(entry) &&
+      typeof entry.id === 'string' &&
+      typeof entry.fork === 'string' &&
+      typeof entry.version === 'string' &&
+      typeof entry.score === 'number' &&
+      typeof entry.severity === 'string' &&
+      Array.isArray(entry.newFindingCodes) &&
+      entry.newFindingCodes.every((c) => typeof c === 'string') &&
+      (entry.removedFindingCodes === undefined ||
+        (Array.isArray(entry.removedFindingCodes) &&
+          entry.removedFindingCodes.every((c) => typeof c === 'string'))) &&
+      (entry.previousVersion === undefined || typeof entry.previousVersion === 'string') &&
+      (entry.previousScore === undefined || typeof entry.previousScore === 'number') &&
+      (entry.previousSeverity === undefined || typeof entry.previousSeverity === 'string') &&
+      (entry.previousAssessment === undefined ||
+        (typeof entry.previousAssessment === 'string' &&
+          VALID_ASSESSMENTS.has(entry.previousAssessment))) &&
+      (entry.assessment === undefined ||
+        (typeof entry.assessment === 'string' && VALID_ASSESSMENTS.has(entry.assessment)));
+    if (!value.diff.added.every(isValidDiffEntry) || !value.diff.changed.every(isValidDiffEntry)) {
+      return false;
     }
   }
 
@@ -352,10 +413,15 @@ export async function scanHandler(context: vscode.ExtensionContext): Promise<voi
     return;
   }
 
-  const report: ScanReport =
+  const prevStored: unknown = context.workspaceState.get(LAST_REPORT_KEY);
+  const previousReport = isValidStoredReport(prevStored) ? prevStored : null;
+  const baseReport: ScanReport =
     extraDiagnostics.length > 0
       ? { ...rawReport, diagnostics: [...extraDiagnostics, ...rawReport.diagnostics] }
       : rawReport;
+  const report: ScanReport = previousReport
+    ? { ...baseReport, diff: diffReports(previousReport, baseReport) }
+    : baseReport;
 
   await context.workspaceState.update(LAST_REPORT_KEY, report);
   log(

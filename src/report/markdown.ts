@@ -31,6 +31,43 @@ export function renderReportMarkdown(report: ScanReport): string {
     );
     lines.push('');
   }
+  if (report.diff) {
+    const { diff } = report;
+    const totalChanges = diff.added.length + diff.changed.length + diff.removed.length;
+    lines.push(`## Changes since last scan (${escapeMarkdown(diff.previousGeneratedAt)})`);
+    if (totalChanges === 0) {
+      lines.push('No changes since last scan.');
+    } else {
+      for (const entry of diff.added) {
+        const addedCodes =
+          entry.newFindingCodes.length > 0 ? ` [${entry.newFindingCodes.join(', ')}]` : '';
+        lines.push(
+          `- [newly reported] ${escapeMarkdown(`${entry.id}@${entry.version}`)} (${escapeMarkdown(entry.fork)}) — ${entry.severity} (${entry.score}/100)${escapeMarkdown(addedCodes)}`,
+        );
+      }
+      for (const entry of diff.changed) {
+        const assessDelta =
+          entry.previousAssessment !== undefined &&
+          entry.assessment !== undefined &&
+          entry.previousAssessment !== entry.assessment
+            ? ` · ${escapeMarkdown(entry.previousAssessment)} → ${escapeMarkdown(entry.assessment)}`
+            : '';
+        const newCodes =
+          entry.newFindingCodes.length > 0 ? ` · new: ${entry.newFindingCodes.join(', ')}` : '';
+        const removedCodes =
+          entry.removedFindingCodes && entry.removedFindingCodes.length > 0
+            ? ` · removed: ${entry.removedFindingCodes.join(', ')}`
+            : '';
+        lines.push(
+          `- [updated] ${escapeMarkdown(entry.id)} (${escapeMarkdown(entry.fork)}): ${escapeMarkdown(entry.previousVersion ?? '')} → ${escapeMarkdown(entry.version)} · ${entry.previousSeverity} (${entry.previousScore}) → ${entry.severity} (${entry.score})${assessDelta}${escapeMarkdown(newCodes)}${escapeMarkdown(removedCodes)}`,
+        );
+      }
+      for (const rem of diff.removed) {
+        lines.push(`- [no longer reported] ${escapeMarkdown(rem)}`);
+      }
+    }
+    lines.push('');
+  }
   lines.push(`- Tool version: ${escapeMarkdown(report.toolVersion)}`);
   lines.push(`- Extensions discovered: ${report.discovered}`);
   lines.push(`- Roots probed: ${report.roots.length}`);
