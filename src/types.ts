@@ -234,6 +234,7 @@ export interface ReportDiffEntry {
   readonly previousAssessment?: AssessmentLabel;
   readonly assessment?: AssessmentLabel;
   readonly newFindingCodes: readonly FindingCode[];
+  readonly removedFindingCodes?: readonly FindingCode[];
 }
 
 export interface ReportDiff {

@@ -439,9 +439,13 @@ export async function scanExtension(
       if (fileStat.size > options.maxFileBytes) {
         filesSkipped++;
         truncated = true;
+        const hint =
+          fileStat.size <= 50_000_000
+            ? ' Increase "extCheckup.scan.maxFileBytes" to scan larger bundles.'
+            : ' Exceeds maximum supported "extCheckup.scan.maxFileBytes" (50000000 bytes).';
         diagnostics.push({
           level: 'warn',
-          message: `Skipping file larger than maxFileBytes (${options.maxFileBytes}): ${fileStat.size} bytes. Increase "extCheckup.scan.maxFileBytes" to scan larger bundles.`,
+          message: `Skipping file larger than maxFileBytes (${options.maxFileBytes}): ${fileStat.size} bytes.${hint}`,
           path: relPath,
         });
         emitPartial();

@@ -18,6 +18,26 @@ export interface HtmlRenderOptions {
 
 const SEVERITY_ORDER: readonly Severity[] = ['critical', 'high', 'medium', 'low', 'info'];
 
+/**
+ * Pure card-filter predicate shared by the inline webview script and unit tests.
+ */
+export function matchesCardFilter(
+  sev: string,
+  assess: string,
+  hay: string,
+  activeSeverity: string,
+  activeAssessment: string,
+  query: string,
+): boolean {
+  const matchFilter = activeAssessment
+    ? activeAssessment === 'flagged'
+      ? assess === 'malicious' || assess === 'suspicious'
+      : assess === activeAssessment
+    : activeSeverity === 'all' || sev === activeSeverity;
+  const matchText = !query || hay.includes(query);
+  return matchFilter && matchText;
+}
+
 function renderActivity(report: ScanReport): string {
   const skipped = report.activity.filesSkippedLowerBound
     ? `≥ ${report.activity.filesSkipped}`
@@ -254,25 +274,31 @@ export function renderReportHtml(report: ScanReport, options: HtmlRenderOptions)
             ? ` <span class="muted">[${escapeHtml(entry.newFindingCodes.join(', '))}]</span>`
             : '';
         items.push(
-          `<li><span class="badge badge-priv">added</span> <code>${escapeHtml(`${entry.id}@${entry.version}`)}</code> (${escapeHtml(entry.fork)}) — ${escapeHtml(entry.severity)} (${entry.score}/100)${codes}</li>`,
+          `<li><span class="badge badge-priv">newly reported</span> <code>${escapeHtml(`${entry.id}@${entry.version}`)}</code> (${escapeHtml(entry.fork)}) — ${escapeHtml(entry.severity)} (${entry.score}/100)${codes}</li>`,
         );
       }
       for (const entry of diff.changed) {
         const assessDelta =
+          entry.previousAssessment !== undefined &&
+          entry.assessment !== undefined &&
           entry.previousAssessment !== entry.assessment
-            ? ` · ${escapeHtml(entry.previousAssessment ?? 'none')} → ${escapeHtml(entry.assessment ?? 'none')}`
+            ? ` · ${escapeHtml(entry.previousAssessment)} → ${escapeHtml(entry.assessment)}`
             : '';
         const codes =
           entry.newFindingCodes.length > 0
             ? ` <span class="muted">new: ${escapeHtml(entry.newFindingCodes.join(', '))}</span>`
             : '';
+        const removedCodes =
+          entry.removedFindingCodes && entry.removedFindingCodes.length > 0
+            ? ` <span class="muted">removed: ${escapeHtml(entry.removedFindingCodes.join(', '))}</span>`
+            : '';
         items.push(
-          `<li><span class="badge sev-medium">updated</span> <code>${escapeHtml(entry.id)}</code> (${escapeHtml(entry.fork)}): ${escapeHtml(entry.previousVersion ?? '')} → ${escapeHtml(entry.version)} · ${escapeHtml(entry.previousSeverity ?? '')} (${entry.previousScore ?? 0}) → ${escapeHtml(entry.severity)} (${entry.score})${assessDelta}${codes}</li>`,
+          `<li><span class="badge sev-medium">updated</span> <code>${escapeHtml(entry.id)}</code> (${escapeHtml(entry.fork)}): ${escapeHtml(entry.previousVersion ?? '')} → ${escapeHtml(entry.version)} · ${escapeHtml(entry.previousSeverity ?? '')} (${entry.previousScore ?? 0}) → ${escapeHtml(entry.severity)} (${entry.score})${assessDelta}${codes}${removedCodes}</li>`,
         );
       }
       for (const rem of diff.removed) {
         items.push(
-          `<li><span class="badge sev-info">removed</span> <code>${escapeHtml(rem)}</code></li>`,
+          `<li><span class="badge sev-info">no longer reported</span> <code>${escapeHtml(rem)}</code></li>`,
         );
       }
       diffHtml = `<section class="card" aria-labelledby="diff-heading">

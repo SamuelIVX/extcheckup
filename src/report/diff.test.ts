@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { type ExtensionRisk, extensionKey, type FindingCode, type ScanReport } from '../types';
 import { diffReports } from './diff';
-import { renderReportHtml } from './html';
+import { matchesCardFilter, renderReportHtml } from './html';
 import { renderReportMarkdown } from './markdown';
 
 function makeRisk(
@@ -122,8 +122,70 @@ describe('diffReports & assessment filter UI', () => {
     expect(md).toContain('[updated]');
     expect(md).toContain('moderate\\-privilege → suspicious');
     expect(md).toContain('CHILD\\_PROCESS');
-    expect(md).toContain('[added]');
-    expect(md).toContain('[removed]');
+    expect(md).toContain('[newly reported]');
+    expect(md).toContain('[no longer reported]');
+  });
+
+  it('matchesCardFilterHandlesAssessmentChipsAndSearch', () => {
+    expect(matchesCardFilter('critical', 'malicious', 'foo', '', 'flagged', '')).toBe(true);
+    expect(matchesCardFilter('high', 'suspicious', 'foo', '', 'flagged', '')).toBe(true);
+    expect(matchesCardFilter('medium', 'high-privilege', 'foo', '', 'flagged', '')).toBe(false);
+    expect(
+      matchesCardFilter('medium', 'high-privilege', 'foo bar', '', 'high-privilege', 'bar'),
+    ).toBe(true);
+    expect(matchesCardFilter('low', 'low-risk', 'foo', 'low', '', '')).toBe(true);
+    expect(matchesCardFilter('low', 'low-risk', 'foo', 'all', '', 'nope')).toBe(false);
+  });
+
+  it('preservesSeparateCustomRootsAndTracksRemovedFindingCodes', () => {
+    const baseA = makeRisk('pub', 'dup', '1.0.0', 0, 'info', []);
+    const baseB: ExtensionRisk = {
+      ...makeRisk('pub', 'dup', '1.0.0', 0, 'info', ['THREAT_INTEL_UNKNOWN']),
+      extension: {
+        ...baseA.extension,
+        fork: 'custom',
+        rootPath: '/roots/custom-2',
+        installDir: '/roots/custom-2/pub.dup-1.0.0',
+        installationKey: JSON.stringify([
+          extensionKey(baseA.extension.id),
+          '/roots/custom-2/pub.dup-1.0.0',
+        ]),
+      },
+    };
+    const rootA: ExtensionRisk = {
+      ...baseA,
+      extension: {
+        ...baseA.extension,
+        fork: 'custom',
+        rootPath: '/roots/custom-1',
+        installDir: '/roots/custom-1/pub.dup-1.0.0',
+        installationKey: JSON.stringify([
+          extensionKey(baseA.extension.id),
+          '/roots/custom-1/pub.dup-1.0.0',
+        ]),
+      },
+    };
+    const rootBCleared: ExtensionRisk = { ...baseB, findings: [] };
+
+    const prev = makeReport('2026-12-23T00:00:00.000Z', [rootA, baseB]);
+    const curr = makeReport('2026-12-24T00:00:00.000Z', [rootA, rootBCleared]);
+    const diff = diffReports(prev, curr);
+
+    expect(diff.changed).toHaveLength(1);
+    expect(diff.changed[0]?.removedFindingCodes).toEqual(['THREAT_INTEL_UNKNOWN']);
+  });
+
+  it('skipsAssessmentDeltaWhenPreviousReportLacksAssessment', () => {
+    const legacyRisk: ExtensionRisk = {
+      ...makeRisk('pub', 'legacy', '1.0.0', 0, 'info', []),
+      assessment: undefined,
+    };
+    const freshRisk = makeRisk('pub', 'legacy', '1.0.0', 0, 'info', [], 'low-risk');
+    const diff = diffReports(
+      makeReport('2026-12-23T00:00:00.000Z', [legacyRisk]),
+      makeReport('2026-12-24T00:00:00.000Z', [freshRisk]),
+    );
+    expect(diff.changed).toEqual([]);
   });
 
   it('reportsNoChangesWhenIdentical', () => {

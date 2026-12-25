@@ -7,8 +7,8 @@
 import type { ExtensionRisk, FindingCode, ReportDiff, ReportDiffEntry, ScanReport } from '../types';
 
 function logicalKey(risk: ExtensionRisk): string {
-  const { id, fork } = risk.extension;
-  return JSON.stringify([fork, id.publisher, id.name]);
+  const { id, fork, rootPath } = risk.extension;
+  return JSON.stringify([fork, rootPath, id.publisher, id.name]);
 }
 
 function displayId(risk: ExtensionRisk): string {
@@ -68,11 +68,13 @@ export function diffReports(previous: ScanReport, current: ScanReport): ReportDi
 
     const prevCodes = codeSet(prev);
     const newFindingCodes = [...currCodes].filter((c) => !prevCodes.has(c)).sort(compareStrings);
+    const removedFindingCodes = [...prevCodes]
+      .filter((c) => !currCodes.has(c))
+      .sort(compareStrings);
     const versionChanged = prev.extension.id.version !== curr.extension.id.version;
     const scoreChanged = prev.score !== curr.score;
     const severityChanged = prev.severity !== curr.severity;
-    const assessmentChanged = prev.assessment !== curr.assessment;
-    const removedFinding = [...prevCodes].some((c) => !currCodes.has(c));
+    const assessmentChanged = prev.assessment !== undefined && prev.assessment !== curr.assessment;
 
     if (
       versionChanged ||
@@ -80,7 +82,7 @@ export function diffReports(previous: ScanReport, current: ScanReport): ReportDi
       severityChanged ||
       assessmentChanged ||
       newFindingCodes.length > 0 ||
-      removedFinding
+      removedFindingCodes.length > 0
     ) {
       changed.push({
         id: displayId(curr),
@@ -94,6 +96,7 @@ export function diffReports(previous: ScanReport, current: ScanReport): ReportDi
         ...(prev.assessment !== undefined ? { previousAssessment: prev.assessment } : {}),
         ...(curr.assessment !== undefined ? { assessment: curr.assessment } : {}),
         newFindingCodes,
+        ...(removedFindingCodes.length > 0 ? { removedFindingCodes } : {}),
       });
     }
   }

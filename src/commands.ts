@@ -266,6 +266,44 @@ export function isValidStoredReport(value: unknown): value is ScanReport {
     }
   }
 
+  if (value.diff !== undefined) {
+    if (
+      !isRecord(value.diff) ||
+      typeof value.diff.previousGeneratedAt !== 'string' ||
+      !Array.isArray(value.diff.added) ||
+      !Array.isArray(value.diff.removed) ||
+      !Array.isArray(value.diff.changed)
+    ) {
+      return false;
+    }
+    if (value.diff.removed.some((item) => typeof item !== 'string')) {
+      return false;
+    }
+    const isValidDiffEntry = (entry: unknown): boolean =>
+      isRecord(entry) &&
+      typeof entry.id === 'string' &&
+      typeof entry.fork === 'string' &&
+      typeof entry.version === 'string' &&
+      typeof entry.score === 'number' &&
+      typeof entry.severity === 'string' &&
+      Array.isArray(entry.newFindingCodes) &&
+      entry.newFindingCodes.every((c) => typeof c === 'string') &&
+      (entry.removedFindingCodes === undefined ||
+        (Array.isArray(entry.removedFindingCodes) &&
+          entry.removedFindingCodes.every((c) => typeof c === 'string'))) &&
+      (entry.previousVersion === undefined || typeof entry.previousVersion === 'string') &&
+      (entry.previousScore === undefined || typeof entry.previousScore === 'number') &&
+      (entry.previousSeverity === undefined || typeof entry.previousSeverity === 'string') &&
+      (entry.previousAssessment === undefined ||
+        (typeof entry.previousAssessment === 'string' &&
+          VALID_ASSESSMENTS.has(entry.previousAssessment))) &&
+      (entry.assessment === undefined ||
+        (typeof entry.assessment === 'string' && VALID_ASSESSMENTS.has(entry.assessment)));
+    if (!value.diff.added.every(isValidDiffEntry) || !value.diff.changed.every(isValidDiffEntry)) {
+      return false;
+    }
+  }
+
   return true;
 }
 

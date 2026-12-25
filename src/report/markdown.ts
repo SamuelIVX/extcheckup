@@ -42,22 +42,28 @@ export function renderReportMarkdown(report: ScanReport): string {
         const addedCodes =
           entry.newFindingCodes.length > 0 ? ` [${entry.newFindingCodes.join(', ')}]` : '';
         lines.push(
-          `- [added] ${escapeMarkdown(`${entry.id}@${entry.version}`)} (${escapeMarkdown(entry.fork)}) — ${entry.severity} (${entry.score}/100)${escapeMarkdown(addedCodes)}`,
+          `- [newly reported] ${escapeMarkdown(`${entry.id}@${entry.version}`)} (${escapeMarkdown(entry.fork)}) — ${entry.severity} (${entry.score}/100)${escapeMarkdown(addedCodes)}`,
         );
       }
       for (const entry of diff.changed) {
         const assessDelta =
+          entry.previousAssessment !== undefined &&
+          entry.assessment !== undefined &&
           entry.previousAssessment !== entry.assessment
-            ? ` · ${escapeMarkdown(entry.previousAssessment ?? 'none')} → ${escapeMarkdown(entry.assessment ?? 'none')}`
+            ? ` · ${escapeMarkdown(entry.previousAssessment)} → ${escapeMarkdown(entry.assessment)}`
             : '';
         const newCodes =
           entry.newFindingCodes.length > 0 ? ` · new: ${entry.newFindingCodes.join(', ')}` : '';
+        const removedCodes =
+          entry.removedFindingCodes && entry.removedFindingCodes.length > 0
+            ? ` · removed: ${entry.removedFindingCodes.join(', ')}`
+            : '';
         lines.push(
-          `- [updated] ${escapeMarkdown(entry.id)} (${escapeMarkdown(entry.fork)}): ${escapeMarkdown(entry.previousVersion ?? '')} → ${escapeMarkdown(entry.version)} · ${entry.previousSeverity} (${entry.previousScore}) → ${entry.severity} (${entry.score})${assessDelta}${escapeMarkdown(newCodes)}`,
+          `- [updated] ${escapeMarkdown(entry.id)} (${escapeMarkdown(entry.fork)}): ${escapeMarkdown(entry.previousVersion ?? '')} → ${escapeMarkdown(entry.version)} · ${entry.previousSeverity} (${entry.previousScore}) → ${entry.severity} (${entry.score})${assessDelta}${escapeMarkdown(newCodes)}${escapeMarkdown(removedCodes)}`,
         );
       }
       for (const rem of diff.removed) {
-        lines.push(`- [removed] ${escapeMarkdown(rem)}`);
+        lines.push(`- [no longer reported] ${escapeMarkdown(rem)}`);
       }
     }
     lines.push('');
