@@ -10,6 +10,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { analyzeGraph, buildDependencyGraph } from './analysis/graph';
 import { analyzeManifest } from './analysis/manifest';
 import {
+  type FileParseCache,
   type ScanOptions,
   type ScanResult,
   type ScanStats,
@@ -103,7 +104,7 @@ export type WorkerTask =
       readonly taskId?: number;
       readonly installationKey: string;
       readonly extension: InstalledExtension;
-      readonly options: Omit<ScanOptions, 'onPartial'>;
+      readonly options: Omit<ScanOptions, 'onPartial' | 'fileParseCache'>;
     };
 
 export type PoolCommand =
@@ -112,7 +113,7 @@ export type PoolCommand =
       readonly taskId: number;
       readonly installationKey: string;
       readonly extension: InstalledExtension;
-      readonly options: Omit<ScanOptions, 'onPartial'>;
+      readonly options: Omit<ScanOptions, 'onPartial' | 'fileParseCache'>;
     }
   | { readonly type: 'shutdown' };
 
@@ -290,14 +291,18 @@ async function runTask(task: WorkerTask): Promise<void> {
   if (task.type === 'scanPool') {
     const port = parentPort;
     if (!port) return;
+    // Content-addressed parse cache shared strictly within this scan worker's lifetime.
+    const poolParseCache: FileParseCache = new Map();
     port.on('message', (cmd: PoolCommand) => {
       if (cmd.type === 'shutdown') {
+        poolParseCache.clear();
         port.close();
         return;
       }
       if (cmd.type === 'scan') {
         scanExtension(cmd.extension, {
           ...cmd.options,
+          fileParseCache: poolParseCache,
           onPartial: (snapshot) => {
             post({
               type: 'partial',
