@@ -97,7 +97,7 @@ describe('Spec 04 — unicode & evidence helpers', () => {
     expect(sanitizedLong.length).toBeLessThanOrEqual(MAX_EVIDENCE_CHARS);
     expect(sanitizedLong).toContain('[redacted]');
 
-    expect(sanitizeEvidence('const token = "sk_live_123456"')).toBe('[redacted: sensitive line]');
+    expect(sanitizeEvidence('const token = "dummy"')).toBe('[redacted: sensitive line]');
     expect(sanitizeEvidence('send("sk_live_abc")')).toBe('send("[redacted]")');
     expect(sanitizeEvidence('header("Basic dXNlcjpwYXNz")')).toBe('header("Basic [redacted]")');
     expect(sanitizeEvidence('x()', 'READS_SENSITIVE_PATH')).toBe('[redacted: sensitive line]');
