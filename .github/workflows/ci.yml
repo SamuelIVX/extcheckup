@@ -15,26 +15,28 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
+          persist-credentials: false
+      - uses: SamuelIVX/workflows/actions/setup-node@d6cc11370b61cc2e24c81a666cac144d4b03e025 # v1.0.2
+        with:
+          version: '22'
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
       - run: npm run build
       - run: npm run package
-      - name: Self-scan packaged VSIX
+      - name: Self-scan and smoke-test packaged VSIX
         run: |
-          VSIX="$(ls extcheckup-*.vsix | head -n 1)"
-          npm run self-scan -- --vsix "${VSIX}"
-      - name: Smoke-test extracted VSIX activation and worker scan
-        run: |
-          VSIX="$(ls extcheckup-*.vsix | head -n 1)"
-          npm run smoke-vsix -- --vsix "${VSIX}"
+          set -- extcheckup-*.vsix
+          if [[ $# != 1 || ! -f "$1" ]]; then
+            echo "Expected exactly one packaged VSIX" >&2
+            exit 1
+          fi
+          npm run self-scan -- --vsix "$1"
+          npm run smoke-vsix -- --vsix "$1"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: extcheckup-build-artifacts
