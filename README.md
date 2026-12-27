@@ -83,6 +83,13 @@ runs on every launch afterward (MITRE ATT&CK
    did"** section: roots scanned, files read/skipped, files written, and every network request
    (empty on a default run).
 
+Choose **Counts only (JSON)** in Export Report for a local `extcheckup-counts-`
+file without extension names, paths, timestamps or evidence in its contents.
+Severity and coverage count only extensions visible after filtering. Inventory
+failures and unindexed candidates cover the whole scan. Missing inventory counts
+appear as `null`. Small counts may still identify a setup. Review the file before
+sharing. Full JSON and Markdown can contain identifying information.
+
 ## How it works
 
 ```

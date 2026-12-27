@@ -21,6 +21,7 @@ import {
   escapeHtml,
   escapeMarkdown,
   REPORT_DISCLAIMER,
+  renderReportCounts,
   renderReportHtml,
   renderReportJson,
   renderReportMarkdown,
@@ -355,6 +356,37 @@ describe('Spec 07 — panel lifecycle & commands', () => {
     expect(createSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('limits counts to reported extensions and omits raw strings', () => {
+    const source = makeReport();
+    const risk = source.extensions[0];
+    if (!risk) throw new Error('Expected a reported extension');
+    const report = makeReport({
+      discovered: 2,
+      extensions: [{ ...risk, coverage: { status: 'partial', reason: '/secret/path' } }],
+      coverage: {
+        status: 'partial',
+        complete: 1,
+        partial: 1,
+        failed: 0,
+        notStarted: 0,
+        timedOut: 0,
+      },
+      inventoryFailures: [],
+    });
+    expect(JSON.parse(renderReportCounts(report))).toEqual({
+      reportedExtensions: 1,
+      reportedSeverity: { critical: 0, high: 1, medium: 0, low: 0, info: 0, unknown: 0 },
+      reportedCoverage: { complete: 0, partial: 1, failed: 0, 'not-started': 0, unknown: 0 },
+      inventoryFailures: 0,
+      unindexedCandidates: null,
+    });
+    const malformed = JSON.parse(JSON.stringify(source));
+    malformed.extensions[0].severity = '__proto__';
+    const counts = JSON.parse(renderReportCounts(malformed));
+    expect(counts.reportedSeverity.unknown).toBe(1);
+    expect(counts.reportedCoverage.unknown).toBe(1);
+  });
+
   it('exportWritesMarkdownAndJsonAndLeavesNoPartialFile', async () => {
     const dir = makeTempDir();
     const report = makeReport();
@@ -374,6 +406,11 @@ describe('Spec 07 — panel lifecycle & commands', () => {
     const mdFile = readdirSync(dir).find((f) => f.endsWith('.md'));
     expect(mdFile).toBeDefined();
     expect(readFileSync(join(dir, mdFile ?? ''), 'utf8')).toContain(REPORT_DISCLAIMER);
+
+    vi.mocked(vscode.window.showQuickPick).mockResolvedValueOnce('Counts only (JSON)' as never);
+    await exportReportHandler(ctx);
+    const countsFile = readdirSync(dir).find((f) => f.startsWith('extcheckup-counts-'));
+    expect(readFileSync(join(dir, countsFile ?? ''), 'utf8')).toBe(renderReportCounts(report));
 
     // Passing a regular file path as targetDir must throw without creating a .tmp file.
     const notADir = join(dir, 'blocker');
