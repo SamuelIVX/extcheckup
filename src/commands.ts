@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { readConfig } from './config';
 import { log, showLogs } from './log';
-import { renderReportJson, renderReportMarkdown } from './report';
+import { renderReportCounts, renderReportJson, renderReportMarkdown } from './report';
 import { diffReports } from './report/diff';
 import { runScanInWorker } from './scanRunner';
 import type { SerializedScanOptions } from './scanWorker';
@@ -466,7 +466,7 @@ export async function showReportHandler(context: vscode.ExtensionContext): Promi
 /**
  * Handler for `extCheckup.exportReport`.
  *
- * Prompts for Markdown or JSON, resolves `config.exportDirectory || os.homedir()`,
+ * Prompts for Markdown, JSON or counts only, resolves `config.exportDirectory || os.homedir()`,
  * writes atomically, and offers an "Open" notification action.
  */
 export async function exportReportHandler(context: vscode.ExtensionContext): Promise<void> {
@@ -484,10 +484,10 @@ export async function exportReportHandler(context: vscode.ExtensionContext): Pro
     return;
   }
 
-  const format = await vscode.window.showQuickPick(['Markdown', 'JSON'], {
+  const format = await vscode.window.showQuickPick(['Markdown', 'JSON', 'Counts only (JSON)'], {
     placeHolder: 'Choose export format for ExtCheckup report',
   });
-  if (format !== 'Markdown' && format !== 'JSON') {
+  if (format !== 'Markdown' && format !== 'JSON' && format !== 'Counts only (JSON)') {
     return;
   }
 
@@ -495,8 +495,14 @@ export async function exportReportHandler(context: vscode.ExtensionContext): Pro
   const targetDir = config.exportDirectory.trim().length > 0 ? config.exportDirectory : homedir();
   const ext = format === 'Markdown' ? 'md' : 'json';
   const suffix = randomBytes(4).toString('hex');
-  const filename = `extcheckup-report-${formatExportTimestamp(new Date())}-${suffix}.${ext}`;
-  const contents = format === 'Markdown' ? renderReportMarkdown(stored) : renderReportJson(stored);
+  const prefix = format === 'Counts only (JSON)' ? 'extcheckup-counts' : 'extcheckup-report';
+  const filename = `${prefix}-${formatExportTimestamp(new Date())}-${suffix}.${ext}`;
+  const render = {
+    Markdown: renderReportMarkdown,
+    JSON: renderReportJson,
+    'Counts only (JSON)': renderReportCounts,
+  };
+  const contents = render[format](stored);
 
   let writtenPath: string;
   try {
