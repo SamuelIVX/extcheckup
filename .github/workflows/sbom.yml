@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   sbom:
-    uses: SamuelIVX/workflows/.github/workflows/sbom.yml@d6cc11370b61cc2e24c81a666cac144d4b03e025 # v1.0.2
+    uses: SamuelIVX/workflows/.github/workflows/sbom.yml@1773994fe354f1ac215a9e12c7d59903b9d26195 # v1.3.0

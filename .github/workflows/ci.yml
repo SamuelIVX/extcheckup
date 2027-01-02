@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: SamuelIVX/workflows/actions/setup-node@d6cc11370b61cc2e24c81a666cac144d4b03e025 # v1.0.2
+      - uses: SamuelIVX/workflows/actions/setup-node@1773994fe354f1ac215a9e12c7d59903b9d26195 # v1.3.0
         with:
           version: '22'
       - run: npm run typecheck
